@@ -866,20 +866,25 @@ fn today_string() -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// 密码页日历：当月月历 + 农历小字 + 中国法定假期配色。
+/// 密码页日历：当月月历 + 天气入格 + 农历小字 + 中国法定假期配色。
 /// 配色语义：当天=强调色底块、假期=红色（含调休连休）、
-/// 调休补班日=右上角橙色「班」、周末=弱化、普通日=前景色。
+/// 调休补班日=右上角橙色「班」、周末=弱化、普通日=前景色；
+/// 有天气的日期（当天起 3–5 天）第二行显示「天气 温度区间」。
 /// 纯渲染无状态，每天由本地日期驱动。
-fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
+fn show_calendar(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    weather: &Option<(String, Vec<calendar::WeatherDay>)>,
+) {
     let (ty, tm, td) = local_today();
     let grid = calendar::month_grid(ty, tm);
     let cols = 7usize;
     let rows = grid.len() / cols;
-    let cell_w = 36.0;
-    let cell_h = 36.0;
-    let header_h = 20.0;
+    let cell_w = 64.0;
+    let cell_h = 60.0;
+    let header_h = 22.0;
 
-    // 标题：公历年月 · 当天农历与干支年。
+    // 标题：公历年月 · 当天农历与干支年 · 天气城市。
     let mut title = tf(
         lang,
         "cal-title",
@@ -901,6 +906,12 @@ fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
             ],
         ));
     }
+    if let Some((city, days)) = weather {
+        if !days.is_empty() {
+            title.push_str(" · ");
+            title.push_str(city);
+        }
+    }
     ui.label(egui::RichText::new(title).weak());
 
     ui.add_space(4.0);
@@ -914,6 +925,7 @@ fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
     let accent = ui.visuals().hyperlink_color;
     let holiday_color = egui::Color32::from_rgb(232, 98, 92);
     let makeup_color = egui::Color32::from_rgb(235, 160, 60);
+    let weather_color = egui::Color32::from_rgb(96, 150, 220);
 
     // 星期表头（周日起头，与 month_grid 对齐）。
     for (c, key) in [
@@ -930,7 +942,7 @@ fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
             center,
             egui::Align2::CENTER_CENTER,
             i18n::t(lang, key),
-            egui::FontId::proportional(11.0),
+            egui::FontId::proportional(12.0),
             weak,
         );
     }
@@ -946,6 +958,13 @@ fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
         let is_today = *d == td;
         let is_weekend = c == 0 || c == 6;
         let hkey = calendar::holiday_label(ty, tm, *d);
+        // 当日天气（预报只覆盖当天起的 3–5 天，此前的日期无）。
+        let wday = weather.as_ref().and_then(|(_, days)| {
+            days.iter().find(|w| {
+                let (wy, wm, wd) = parse_iso_date(&w.date);
+                wy == ty && wm == tm && wd == *d
+            })
+        });
 
         if is_today {
             painter.rect_filled(
@@ -954,19 +973,6 @@ fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
                 accent.gamma_multiply(0.35),
             );
         }
-
-        // 小字行：假期名 > 农历初一显示月名 > 农历日名。
-        let sub = if let Some(k) = hkey {
-            i18n::t(lang, k).to_string()
-        } else if let Some(l) = calendar::solar_to_lunar(ty, tm, *d) {
-            if l.day == 1 {
-                calendar::lunar_month_name(l.month, l.leap)
-            } else {
-                calendar::lunar_day_name(l.day)
-            }
-        } else {
-            String::new()
-        };
 
         let num_color = if is_today {
             accent
@@ -978,68 +984,75 @@ fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
             fg
         };
         painter.text(
-            egui::pos2(center.x, top + cell_h * 0.32),
+            egui::pos2(center.x, top + cell_h * 0.24),
             egui::Align2::CENTER_CENTER,
             d.to_string(),
-            egui::FontId::proportional(13.0),
+            egui::FontId::proportional(17.0),
             num_color,
         );
-        if !sub.is_empty() {
+
+        // 第二行：天气（有预报时）。
+        if let Some(w) = wday {
+            let label = i18n::t(lang, calendar::weather_label_key(w.code));
+            painter.text(
+                egui::pos2(center.x, top + cell_h * 0.52),
+                egui::Align2::CENTER_CENTER,
+                format_weather_cell(label, w.tmax, w.tmin),
+                egui::FontId::proportional(10.0),
+                weather_color,
+            );
+        }
+
+        // 第三行：假期名（红色）> 农历（初一显示月名，弱色）。
+        let sub = if let Some(k) = hkey {
+            Some(i18n::t(lang, k).to_string())
+        } else {
+            calendar::solar_to_lunar(ty, tm, *d).map(|l| {
+                if l.day == 1 {
+                    calendar::lunar_month_name(l.month, l.leap)
+                } else {
+                    calendar::lunar_day_name(l.day)
+                }
+            })
+        };
+        if let Some(sub) = sub {
             let sub_color = if hkey.is_some() { holiday_color } else { weak };
             painter.text(
-                egui::pos2(center.x, top + cell_h * 0.72),
+                egui::pos2(center.x, top + cell_h * 0.78),
                 egui::Align2::CENTER_CENTER,
                 sub,
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(10.0),
                 sub_color,
             );
         }
         if calendar::is_makeup_workday(ty, tm, *d) {
             painter.text(
-                egui::pos2(left + cell_w - 7.0, top + 7.0),
+                egui::pos2(left + cell_w - 9.0, top + 9.0),
                 egui::Align2::CENTER_CENTER,
                 i18n::t(lang, "cal-makeup"),
-                egui::FontId::proportional(8.0),
+                egui::FontId::proportional(9.0),
                 makeup_color,
             );
         }
     }
 }
 
-/// 密码页天气条：定位城市 + 从当天起 5 天（离线/失败静默不显示）。
-fn show_weather(
-    ui: &mut egui::Ui,
-    lang: Lang,
-    weather: &Option<(String, Vec<calendar::WeatherDay>)>,
-) {
-    let Some((city, days)) = weather else {
-        return;
-    };
-    if days.is_empty() {
-        return;
+/// "YYYY-MM-DD" → (年, 月, 日)；非预期格式返回 (0, 0, 0)（调用方按不匹配处理）。
+fn parse_iso_date(s: &str) -> (i64, u32, u32) {
+    let bytes = s.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return (0, 0, 0);
     }
-    let parts: Vec<String> = days
-        .iter()
-        .map(|d| {
-            let md = d
-                .date
-                .get(5..10)
-                .unwrap_or(d.date.as_str())
-                .replace('-', "/");
-            format!(
-                "{md} {} {}°/{}°",
-                i18n::t(lang, calendar::weather_label_key(d.code)),
-                d.tmax,
-                d.tmin
-            )
-        })
-        .collect();
-    ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(format!("{city} · {}", parts.join("   ")))
-            .weak()
-            .size(12.0),
-    );
+    let num = |r: std::ops::Range<usize>| s[r].parse::<i64>().unwrap_or(0);
+    let y = num(0..4);
+    let m = num(5..7) as u32;
+    let d = num(8..10) as u32;
+    (y, m, d)
+}
+
+/// 日期格内的天气短行："晴 15°/6°"（语言由 label 决定）。
+fn format_weather_cell(label: &str, tmax: i64, tmin: i64) -> String {
+    format!("{label} {tmax}°/{tmin}°")
 }
 
 /// 版本显示：补丁位为 0 时只显示 major.minor（0.9.0 → "0.9"）。
@@ -1067,10 +1080,31 @@ fn format_build_time_utc(epoch_secs: i64) -> String {
     )
 }
 
+/// 构建日期（build.rs 注入的 GIT_PM_BUILD_EPOCH → "YYYY-MM-DD"）；
+/// 注入缺失时回退占位符。
+fn build_date_utc() -> String {
+    let epoch: i64 = option_env!("GIT_PM_BUILD_EPOCH")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if epoch <= 0 {
+        return "----".to_string();
+    }
+    format_build_time_utc(epoch)[..10].to_string()
+}
+
+/// 构建次数（build.rs 以 `git rev-list --count HEAD` 注入；缺失回退 0）。
+fn build_number() -> &'static str {
+    option_env!("GIT_PM_BUILD_NUMBER").unwrap_or("0")
+}
+
+/// 主页右下角版本角标文案："v0.91 · 2026-11-29 · 构建 #216"。
+fn format_version_corner(version: &str, date: &str, build: &str, build_word: &str) -> String {
+    format!("v{version} · {date} · {build_word}#{build}")
+}
+
 /// 运行时依赖库名清单（build.rs 从 Cargo.toml 注入，逗号分隔）。
 fn dependency_list() -> Vec<&'static str> {
-    const FALLBACK: &str =
-        "eframe,egui_extras,rusqlite,argon2,aes-gcm,rand,rfd,ureq,windows-sys";
+    const FALLBACK: &str = "eframe,egui_extras,rusqlite,argon2,aes-gcm,rand,rfd,ureq,windows-sys";
     let raw = option_env!("GIT_PM_DEPENDENCIES").unwrap_or(FALLBACK);
     raw.split(',')
         .map(str::trim)
@@ -2237,10 +2271,9 @@ impl GitPmApp {
                     self.submit_setup();
                 }
                 self.show_error(ui);
-                // 日历 + 农历 + 假期 + 天气（离线静默）。
-                ui.add_space(16.0);
-                show_calendar(ui, lang);
-                show_weather(ui, lang, &self.weather);
+                // 日历（天气信息并入日期格，离线静默）。
+                ui.add_space(12.0);
+                show_calendar(ui, lang, &self.weather);
             });
         });
     }
@@ -2355,10 +2388,9 @@ impl GitPmApp {
                     self.submit_unlock();
                 }
                 self.show_error(ui);
-                // 日历 + 农历 + 假期 + 天气（离线静默）。
-                ui.add_space(16.0);
-                show_calendar(ui, lang);
-                show_weather(ui, lang, &self.weather);
+                // 日历（天气信息并入日期格，离线静默）。
+                ui.add_space(12.0);
+                show_calendar(ui, lang, &self.weather);
             });
         });
     }
@@ -2403,6 +2435,7 @@ impl GitPmApp {
     }
 
     fn show_main(&mut self, ctx: &egui::Context) {
+        let lang = self.lang;
         self.drain_results();
         self.drain_loc_results();
         self.drain_scan_results();
@@ -2432,6 +2465,19 @@ impl GitPmApp {
             }
             self.show_error(ui);
         });
+        // 右下角版本角标：版本 · 编译日期 · 构建次数（只读悬浮层）。
+        let corner = format_version_corner(
+            &display_version(env!("CARGO_PKG_VERSION")),
+            &build_date_utc(),
+            build_number(),
+            i18n::t(lang, "main-build"),
+        );
+        egui::Area::new(egui::Id::new("version_corner"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-10.0, -4.0])
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(corner).weak().size(11.0));
+            });
         self.show_remove_confirm(ctx);
         self.show_clone_dialog(ctx);
         self.show_group_dialog(ctx);
@@ -7320,6 +7366,42 @@ mod tests {
         assert_eq!(format_build_time_utc(951782400), "2000-02-29 00:00 UTC");
         assert_eq!(format_build_time_utc(1735689600), "2025-01-01 00:00 UTC");
         assert_eq!(format_build_time_utc(1764318600), "2025-11-28 08:30 UTC");
+    }
+
+    #[test]
+    fn parse_iso_date_cases() {
+        assert_eq!(parse_iso_date("2026-11-29"), (2026, 11, 29));
+        assert_eq!(parse_iso_date("2026-02-01"), (2026, 2, 1));
+        // 非预期格式 → (0,0,0)，与任何真实日期不匹配。
+        assert_eq!(parse_iso_date("2026-1-9"), (0, 0, 0));
+        assert_eq!(parse_iso_date("bad"), (0, 0, 0));
+        assert_eq!(parse_iso_date(""), (0, 0, 0));
+    }
+
+    #[test]
+    fn weather_cell_text_format() {
+        assert_eq!(format_weather_cell("晴", 15, 6), "晴 15°/6°");
+        assert_eq!(format_weather_cell("Rain", 21, 10), "Rain 21°/10°");
+        assert_eq!(format_weather_cell("雪", 0, -8), "雪 0°/-8°");
+    }
+
+    #[test]
+    fn version_corner_format() {
+        assert_eq!(
+            format_version_corner("0.91", "2026-11-29", "216", "构建"),
+            "v0.91 · 2026-11-29 · 构建#216"
+        );
+        assert_eq!(
+            format_version_corner("0.91", "2026-11-29", "216", "Build"),
+            "v0.91 · 2026-11-29 · Build#216"
+        );
+    }
+
+    #[test]
+    fn build_helpers_have_fallbacks() {
+        // 编译期注入缺失时的兜底（正常构建注入的是真实值）。
+        assert!(!build_number().is_empty());
+        assert!(!build_date_utc().is_empty());
     }
 
     #[test]

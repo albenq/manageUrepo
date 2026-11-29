@@ -23,6 +23,18 @@ fn main() {
         .as_secs();
     println!("cargo:rustc-env=GIT_PM_BUILD_EPOCH={epoch}");
 
+    // GIT_PM_BUILD_NUMBER: 主页右下角显示的构建次数。用 git 提交计数
+    // （单调递增、随每次构建产出变化）；git 不可用时回退 0。
+    let build_number = std::process::Command::new("git")
+        .args(["rev-list", "--count", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "0".to_string());
+    println!("cargo:rustc-env=GIT_PM_BUILD_NUMBER={build_number}");
+
     // Only embed resources when compiling for Windows targets;
     // this is a no-op on every other target OS (cross-compile friendly).
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
