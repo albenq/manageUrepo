@@ -777,6 +777,48 @@ fn show_section(
 
 // ------------------------------------------------------ about / version
 
+/// 时钟显示：时:分:秒，两位补零（密码页每秒刷新）。
+fn format_time_hms(hour: u32, minute: u32, second: u32) -> String {
+    format!("{hour:02}:{minute:02}:{second:02}")
+}
+
+/// 当前本地时间（Windows GetLocalTime）；非 Windows 回退为 UTC。
+fn clock_hms_now() -> String {
+    #[cfg(windows)]
+    {
+        // windows-sys 0.59 只有 SYSTEMTIME 结构体、没有 GetLocalTime 包装，
+        // 直接声明 kernel32 导入（kernel32 在 MSVC/GNU 目标均为默认链接）。
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SYSTEMTIME);
+        }
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format_time_hms(
+            st.wHour.into(),
+            st.wMinute.into(),
+            st.wSecond.into(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let secs_of_day = now.rem_euclid(86_400);
+        let _ = civil_from_days(now.div_euclid(86_400));
+        format_time_hms(
+            (secs_of_day / 3600) as u32,
+            (secs_of_day % 3600) / 60 as u32,
+            (secs_of_day % 60) as u32,
+        )
+    }
+}
+
 /// 版本显示：补丁位为 0 时只显示 major.minor（0.9.0 → "0.9"）。
 /// 版本号约定：Cargo.toml 的 semver 三段式（0.9.0），每次版本变更
 /// minor +1（即 +0.01）；补丁位非 0 时原样显示。
@@ -1710,6 +1752,9 @@ pub struct GitPmApp {
     show_tool_gen_window: bool,
     /// 顶栏「帮助 → 关于 LocalRepoManager…」打开的关于窗口。
     show_about_window: bool,
+    /// 密码页首帧 / 出错后重新聚焦密码框的待办标记（一次性）。
+    focus_setup_pw1: bool,
+    focus_unlock_pw: bool,
     gen_opts: GenOptions,
     /// `false` = 明文显示生成结果（默认，可选中复制）；`true` = 用 `•` 遮蔽显示。
     gen_masked: bool,
@@ -1797,6 +1842,8 @@ impl GitPmApp {
             show_gen_dialog: false,
             show_tool_gen_window: false,
             show_about_window: false,
+            focus_setup_pw1: true,
+            focus_unlock_pw: true,
             gen_opts: GenOptions::default(),
             gen_masked: false,
             gen_result: String::new(),
@@ -1889,13 +1936,24 @@ impl GitPmApp {
                 ui.add_space(8.0);
                 ui.label(i18n::t(lang, "setup-intro"));
                 ui.label(i18n::t(lang, "setup-warning"));
-                ui.add_space(24.0);
-                ui.add_sized(
+                ui.add_space(12.0);
+                // 当前时间时钟（时:分:秒），配合每秒重绘刷新。
+                ui.label(
+                    egui::RichText::new(clock_hms_now())
+                        .monospace()
+                        .size(18.0)
+                        .weak(),
+                );
+                ui.add_space(12.0);
+                let field = ui.add_sized(
                     [FIELD_WIDTH, 24.0],
                     egui::TextEdit::singleline(&mut self.setup_pw1)
                         .password(true)
                         .hint_text(i18n::t(lang, "hint-master-password")),
                 );
+                if std::mem::take(&mut self.focus_setup_pw1) {
+                    field.request_focus();
+                }
                 ui.add_space(8.0);
                 let confirm = ui.add_sized(
                     [FIELD_WIDTH, 24.0],
@@ -1924,11 +1982,13 @@ impl GitPmApp {
         self.error = None;
         if self.setup_pw1.is_empty() || self.setup_pw2.is_empty() {
             self.error = Some(i18n::t(self.lang, "err-setup-empty").into());
+            self.focus_setup_pw1 = true;
             return;
         }
         if self.setup_pw1 != self.setup_pw2 {
             self.error = Some(i18n::t(self.lang, "err-setup-mismatch").into());
             self.setup_pw2.clear();
+            self.focus_setup_pw1 = true;
             return;
         }
         let Some(conn) = self.conn.as_ref() else {
@@ -1986,13 +2046,24 @@ impl GitPmApp {
                 ui.heading(i18n::t(lang, "unlock-title"));
                 ui.add_space(8.0);
                 ui.label(i18n::t(lang, "unlock-intro"));
-                ui.add_space(24.0);
+                ui.add_space(12.0);
+                // 当前时间时钟（时:分:秒），配合每秒重绘刷新。
+                ui.label(
+                    egui::RichText::new(clock_hms_now())
+                        .monospace()
+                        .size(18.0)
+                        .weak(),
+                );
+                ui.add_space(12.0);
                 let field = ui.add_sized(
                     [FIELD_WIDTH, 24.0],
                     egui::TextEdit::singleline(&mut self.unlock_pw)
                         .password(true)
                         .hint_text(i18n::t(lang, "hint-master-password")),
                 );
+                if std::mem::take(&mut self.focus_unlock_pw) {
+                    field.request_focus();
+                }
                 let pressed_enter =
                     field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(12.0);
@@ -2027,9 +2098,12 @@ impl GitPmApp {
                 CryptoError::WrongMaster => {
                     self.error = Some(i18n::t(self.lang, "err-wrong-master").into());
                     self.unlock_pw.clear();
+                    // 密码错误：光标回到密码框，直接重输。
+                    self.focus_unlock_pw = true;
                 }
                 other => {
-                    self.error = Some(tf(self.lang, "err-unlock", &[("err", &other.to_string())]))
+                    self.error = Some(tf(self.lang, "err-unlock", &[("err", &other.to_string())]));
+                    self.focus_unlock_pw = true;
                 }
             },
         }
@@ -5809,6 +5883,10 @@ impl eframe::App for GitPmApp {
             Phase::Unlock => self.show_unlock(ctx),
             Phase::Main => self.show_main(ctx),
         }
+        // 密码页有时钟显示：保持每秒重绘，秒数实时走动。
+        if matches!(self.phase, Phase::Setup | Phase::Unlock) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 }
 
@@ -6806,6 +6884,14 @@ mod tests {
         // target 段（cfg(windows).dependencies）的名字也被收集。
         #[cfg(windows)]
         assert!(deps.contains(&"windows-sys"), "windows-sys missing: {deps:?}");
+    }
+
+    #[test]
+    fn format_time_hms_pads_two_digits() {
+        // 密码页时钟：时:分:秒，两位补零。
+        assert_eq!(format_time_hms(0, 0, 0), "00:00:00");
+        assert_eq!(format_time_hms(9, 5, 3), "09:05:03");
+        assert_eq!(format_time_hms(23, 59, 59), "23:59:59");
     }
 
     #[test]
