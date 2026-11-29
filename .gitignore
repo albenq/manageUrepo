@@ -1,5 +1,6 @@
 /target
 /gitpm.db*
+/gitpm-weather.json
 /.superpowers/
 /opencode.json
 *.png

@@ -24,6 +24,7 @@ cargo run --release
 
 - 第一次启动会进入「设置主密码」界面：输入主密码并重复确认即可。主密码用于加密本机保存的凭据，**无法找回，请务必牢记**。
 - 之后每次启动都会要求输入主密码解锁，才能进入主界面。设置与解锁页面会自动聚焦密码输入框（密码错误后焦点同样回到输入框），并显示每秒刷新的当前时间时钟（时:分:秒）。
+- 设置与解锁页面下方内置**当月日历**：当天以主题强调色块高亮，每天下附农历小字（初一等，初一显示月名）；中国法定假期（含国务院年度调休安排，如 2026 年）以红色标注、调休补班日在右上角标橙色「班」。页面底部在联网时显示**天气**：自动 IP 定位（ipwho.is），优先 open-meteo 未来 5 天预报、不可达时回退 wttr.in（3 天）；按天缓存于 `gitpm-weather.json`，同一天内再次打开不重复联网，离线或失败时静默不显示。
 - 不保存凭据也可以正常使用 LocalRepoManager 的其他功能（仅 push/pull 时不会自动注入凭据）。
 
 ### 数据文件
@@ -52,7 +53,7 @@ cargo run --release
 - **密码生成器**：凭据对话框内一键生成强密码，长度 8–64 可调，大小写字母与数字固定包含，特殊字符可选；结果仅保存在内存中，可复制或直接填入密码框。
 - **独立密码生成器**：菜单「工具 → 密码生成器」打开独立窗口，生成规则与凭据对话框内的生成器一致；结果仅保存在内存中，可复制，关闭窗口即丢弃。
 
-- **关于窗口**：菜单「帮助 → 关于 LocalRepoManager…」显示版本号（当前 0.9，此后每次版本变更 +0.01）、构建时间（UTC，编译时由 build.rs 注入）、运行时依赖库清单（build.rs 从 Cargo.toml 自动提取）与作者信息（Albert · Opencode · GLM-5.3 · DeepSeek4.1）。
+- **关于窗口**：菜单「帮助 → 关于 LocalRepoManager…」显示版本号（当前 0.10，此后每次版本变更 +0.01）、构建时间（UTC，编译时由 build.rs 注入）、运行时依赖库清单（build.rs 从 Cargo.toml 自动提取）与作者信息（Albert · Opencode · GLM-5.3 · DeepSeek4.1）。
 - **主题切换**：菜单栏「主题」可在暗黑 / 明亮之间切换，立即生效；偏好写入本地数据库，重启后保持上次选择。
 - **中央文件浏览器**：选中项目后，中央面板以多列列表展示工作区文件（名称 / 类型 / 大小 / 修改时间，列宽可拖拽调整）；目录整行可点击进入，「上一级」返回上级目录；`.git` 等隐藏项整行置灰但仍可进入；文件仅只读展示，不会修改任何内容。
 - **git 操作后台执行**：提交、拉取、推送、新建分支、打标签等操作均在后台线程执行（克隆除外，为同步执行），操作期间相关按钮禁用并显示动态进度条，窗口不再冻结；选中项目刷新状态时同样显示「加载中…」进度条。
@@ -99,6 +100,7 @@ The window opens at 1440×900 by default (minimum 1200×800) and can be resized 
 
 - On first launch you will see the "Set Master Password" screen: enter a master password and confirm it. The master password encrypts credentials stored on this machine — **it cannot be recovered, so keep it safe**.
 - Every subsequent launch asks for the master password to unlock the vault before entering the main screen. The setup and unlock screens auto-focus the password field (focus returns to it after a wrong password) and show a current-time clock (HH:MM:SS) that refreshes every second.
+- Below the form on both password screens sits a **monthly calendar**: today is highlighted with the theme's accent color, and each day carries a small lunar label (e.g. 初一; the month name is shown on the first lunar day). Chinese statutory holidays (including the State Council's annual arrangement, e.g. 2026) are marked in red, and makeup workdays (调休补班) show an orange "班" badge in the corner. When online, the screens also show a **weather strip**: automatic IP geolocation (ipwho.is), preferring a 5-day open-meteo forecast with a wttr.in fallback (3 days) when unreachable. Forecasts are cached per day in `gitpm-weather.json` — reopening the app the same day never hits the network again; offline or on failure the strip is silently hidden.
 - LocalRepoManager works fine without stored credentials (push/pull simply won't auto-inject credentials).
 
 ### Data Files
@@ -145,7 +147,7 @@ The `-L native` path works around `windows_x86_64_msvc`'s build script not recog
 - **Password generator**: one-click strong password generation inside the credentials dialog; length 8–64, upper/lowercase letters and digits always included, special characters optional. The result lives only in memory and can be copied or inserted into the password field.
 - **Standalone password generator**: menu "Tools → Password Generator" opens a standalone window with the same rules; the result lives only in memory, can be copied, and is discarded when the window closes.
 
-- **About window**: menu "Help → About LocalRepoManager…" shows the version (currently 0.9, +0.01 on every future version change), the build time (UTC, injected by build.rs at compile time), the runtime dependency list (extracted from Cargo.toml by build.rs), and the authors (Albert · Opencode · GLM-5.3 · DeepSeek4.1).
+- **About window**: menu "Help → About LocalRepoManager…" shows the version (currently 0.10, +0.01 on every future version change), the build time (UTC, injected by build.rs at compile time), the runtime dependency list (extracted from Cargo.toml by build.rs), and the authors (Albert · Opencode · GLM-5.3 · DeepSeek4.1).
 - **Theme switcher**: the "Theme" menu toggles dark / light instantly; the preference is persisted in the local database and restored on restart.
 - **Central file browser**: with a project selected, the central panel lists working-tree files in columns (name / type / size / modified time, with draggable column widths); click a directory row to enter it, "Up" goes back; hidden entries such as `.git` are grayed out but still clickable; files are read-only and never modified.
 - **Background git operations**: commit, pull, push, branch creation, and tagging all run on background threads (cloning is the exception and runs synchronously). Relevant buttons are disabled with an animated progress bar while an operation runs, so the window never freezes; refreshing a project's status shows a "Loading…" progress bar too.

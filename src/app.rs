@@ -13,6 +13,7 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::browser;
+use crate::calendar;
 use crate::crypto::{self, CryptoError, VaultKeys};
 use crate::db::{self, Project};
 use crate::git;
@@ -86,6 +87,16 @@ const GROUP_UNGROUPED_KEY: &str = "group-ungrouped";
 
 /// Local database, created next to the program's working directory.
 const DB_PATH: &str = "gitpm.db";
+
+/// 天气按天缓存文件（与 gitpm.db 同目录）。以获取当天日期为键，
+/// 一天内重复打开程序直接命中缓存，不联网。
+const WEATHER_CACHE_PATH: &str = "gitpm-weather.json";
+
+/// 天气后台线程回传：定位城市 + 从当天起的逐日预报。
+struct WeatherMsg {
+    city: String,
+    days: Vec<calendar::WeatherDay>,
+}
 
 /// Width of the centered password inputs on the Setup/Unlock screens.
 const FIELD_WIDTH: f32 = 320.0;
@@ -192,14 +203,12 @@ fn custom_visuals(theme: Theme) -> egui::Visuals {
             v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(56, 69, 82);
             v.widgets.hovered.bg_fill = egui::Color32::from_rgb(56, 69, 82);
             v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, COLOR_ACCENT);
-            v.widgets.hovered.fg_stroke =
-                egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
+            v.widgets.hovered.fg_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
             v.widgets.active.weak_bg_fill = egui::Color32::from_rgb(30, 118, 110);
             v.widgets.active.bg_fill = COLOR_ACCENT;
             v.widgets.active.bg_stroke =
                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(77, 208, 196));
-            v.widgets.active.fg_stroke =
-                egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
+            v.widgets.active.fg_stroke = egui::Stroke::new(1.5_f32, egui::Color32::WHITE);
         }
         Theme::Light => {
             v.panel_fill = egui::Color32::from_rgb(252, 253, 255);
@@ -249,7 +258,6 @@ fn custom_visuals(theme: Theme) -> egui::Visuals {
     v.menu_rounding = egui::Rounding::same(7.0);
     v
 }
-
 
 /// One rendered git invocation in the bottom read-only output area.
 struct LogEntry {
@@ -415,7 +423,11 @@ fn send_plain_pull(tx: &mpsc::Sender<GitResult>, project_id: i64, path: &Path) {
 fn send_plain_push(tx: &mpsc::Sender<GitResult>, project_id: i64, path: &Path, branch: &str) {
     let label = format!("git push {DEFAULT_PUSH_REMOTE} {branch}");
     let output = git::push(path, DEFAULT_PUSH_REMOTE, branch);
-    let _ = tx.send(GitResult { project_id, kind: ResultKind::Push(label), output });
+    let _ = tx.send(GitResult {
+        project_id,
+        kind: ResultKind::Push(label),
+        output,
+    });
 }
 
 /// Worker helper: run a plain `git push [-u] <remote> <branch>` (push dialog,
@@ -435,7 +447,11 @@ fn send_plain_push_to(
     } else {
         git::push(path, remote, branch)
     };
-    let _ = tx.send(GitResult { project_id, kind: ResultKind::PushTo(label), output });
+    let _ = tx.send(GitResult {
+        project_id,
+        kind: ResultKind::PushTo(label),
+        output,
+    });
 }
 
 /// 判定一次推送是否需要「上游回写」：只有**注入凭据**且带 `-u` 的推送
@@ -485,7 +501,11 @@ fn restore_upstream_remote(
     stderr.push_str(&detail);
     // 双保险：合成后的完整输出整体再脱敏一次。
     Ok(redact_output(
-        git::GitOutput { code: push_out.code, stdout: push_out.stdout, stderr },
+        git::GitOutput {
+            code: push_out.code,
+            stdout: push_out.stdout,
+            stderr,
+        },
         &pairs,
     ))
 }
@@ -503,9 +523,18 @@ fn output_lines(out: &git::GitOutput) -> Vec<String> {
 /// successful queries, so all sections render as ok).
 fn snapshot_from_cache(cache: &CachedStatus) -> StatusSnapshot {
     StatusSnapshot {
-        status: Some(StatusSection { ok: true, text: cache.porcelain.clone() }),
-        branches: Some(StatusSection { ok: true, text: cache.branches.join("\n") }),
-        tags: Some(StatusSection { ok: true, text: cache.tags.join("\n") }),
+        status: Some(StatusSection {
+            ok: true,
+            text: cache.porcelain.clone(),
+        }),
+        branches: Some(StatusSection {
+            ok: true,
+            text: cache.branches.join("\n"),
+        }),
+        tags: Some(StatusSection {
+            ok: true,
+            text: cache.tags.join("\n"),
+        }),
     }
 }
 
@@ -690,11 +719,7 @@ fn format_svn_status(lang: Lang, raw: &str) -> String {
 
 /// 行数统计报告（写入底部输出区的多行文本）。
 /// 空结果显示单句空文案；扩展名聚合最多展示 20 行。
-fn format_loc_stats(
-    lang: Lang,
-    stats: &loc::LocStats,
-    elapsed: std::time::Duration,
-) -> String {
+fn format_loc_stats(lang: Lang, stats: &loc::LocStats, elapsed: std::time::Duration) -> String {
     if stats.files == 0 {
         return i18n::t(lang, "loc-empty").to_string();
     }
@@ -749,12 +774,7 @@ fn format_loc_stats(
 }
 
 /// Render one status-area section: plain text on success, red on failure.
-fn show_section(
-    ui: &mut egui::Ui,
-    lang: Lang,
-    title: &str,
-    section: Option<&StatusSection>,
-) {
+fn show_section(ui: &mut egui::Ui, lang: Lang, title: &str, section: Option<&StatusSection>) {
     ui.add_space(4.0);
     // 小节标题用主色（hyperlink_color 在两个主题下都是青绿系），与正文区分。
     ui.label(
@@ -797,11 +817,7 @@ fn clock_hms_now() -> String {
         unsafe {
             GetLocalTime(&mut st);
         }
-        format_time_hms(
-            st.wHour.into(),
-            st.wMinute.into(),
-            st.wSecond.into(),
-        )
+        format_time_hms(st.wHour.into(), st.wMinute.into(), st.wSecond.into())
     }
     #[cfg(not(windows))]
     {
@@ -810,13 +826,220 @@ fn clock_hms_now() -> String {
             .unwrap_or_default()
             .as_secs() as i64;
         let secs_of_day = now.rem_euclid(86_400);
-        let _ = civil_from_days(now.div_euclid(86_400));
+        let _ = calendar::civil_from_days(now.div_euclid(86_400));
         format_time_hms(
             (secs_of_day / 3600) as u32,
             (secs_of_day % 3600) / 60 as u32,
             (secs_of_day % 60) as u32,
         )
     }
+}
+
+/// 当前本地日期 `(年, 月, 日)`。Windows 用 GetLocalTime；非 Windows 回退 UTC。
+fn local_today() -> (i64, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::SYSTEMTIME;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SYSTEMTIME);
+        }
+        let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        (i64::from(st.wYear), st.wMonth.into(), st.wDay.into())
+    }
+    #[cfg(not(windows))]
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        calendar::civil_from_days(now.div_euclid(86_400))
+    }
+}
+
+/// 今天 "YYYY-MM-DD"（天气缓存键 / 天气日期行同格式）。
+fn today_string() -> String {
+    let (y, m, d) = local_today();
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// 密码页日历：当月月历 + 农历小字 + 中国法定假期配色。
+/// 配色语义：当天=强调色底块、假期=红色（含调休连休）、
+/// 调休补班日=右上角橙色「班」、周末=弱化、普通日=前景色。
+/// 纯渲染无状态，每天由本地日期驱动。
+fn show_calendar(ui: &mut egui::Ui, lang: Lang) {
+    let (ty, tm, td) = local_today();
+    let grid = calendar::month_grid(ty, tm);
+    let cols = 7usize;
+    let rows = grid.len() / cols;
+    let cell_w = 36.0;
+    let cell_h = 36.0;
+    let header_h = 20.0;
+
+    // 标题：公历年月 · 当天农历与干支年。
+    let mut title = tf(
+        lang,
+        "cal-title",
+        &[("y", &ty.to_string()), ("m", &tm.to_string())],
+    );
+    if let Some(l) = calendar::solar_to_lunar(ty, tm, td) {
+        let name = format!(
+            "{}{}",
+            calendar::lunar_month_name(l.month, l.leap),
+            calendar::lunar_day_name(l.day)
+        );
+        title.push_str(" · ");
+        title.push_str(&tf(
+            lang,
+            "cal-lunar",
+            &[
+                ("name", name.as_str()),
+                ("ganzhi", calendar::ganzhi_year(l.year).as_str()),
+            ],
+        ));
+    }
+    ui.label(egui::RichText::new(title).weak());
+
+    ui.add_space(4.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(cell_w * cols as f32, header_h + cell_h * rows as f32),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    let fg = ui.visuals().text_color();
+    let weak = ui.visuals().weak_text_color();
+    let accent = ui.visuals().hyperlink_color;
+    let holiday_color = egui::Color32::from_rgb(232, 98, 92);
+    let makeup_color = egui::Color32::from_rgb(235, 160, 60);
+
+    // 星期表头（周日起头，与 month_grid 对齐）。
+    for (c, key) in [
+        "cal-wd-0", "cal-wd-1", "cal-wd-2", "cal-wd-3", "cal-wd-4", "cal-wd-5", "cal-wd-6",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let center = egui::pos2(
+            rect.left() + (c as f32 + 0.5) * cell_w,
+            rect.top() + header_h * 0.5,
+        );
+        painter.text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            i18n::t(lang, key),
+            egui::FontId::proportional(11.0),
+            weak,
+        );
+    }
+
+    // 日期格。
+    for (idx, day) in grid.iter().enumerate() {
+        let Some(d) = day else { continue };
+        let c = idx % cols;
+        let r = idx / cols;
+        let left = rect.left() + c as f32 * cell_w;
+        let top = rect.top() + header_h + r as f32 * cell_h;
+        let center = egui::pos2(left + cell_w * 0.5, top + cell_h * 0.5);
+        let is_today = *d == td;
+        let is_weekend = c == 0 || c == 6;
+        let hkey = calendar::holiday_label(ty, tm, *d);
+
+        if is_today {
+            painter.rect_filled(
+                egui::Rect::from_center_size(center, egui::vec2(cell_w - 4.0, cell_h - 4.0)),
+                6.0,
+                accent.gamma_multiply(0.35),
+            );
+        }
+
+        // 小字行：假期名 > 农历初一显示月名 > 农历日名。
+        let sub = if let Some(k) = hkey {
+            i18n::t(lang, k).to_string()
+        } else if let Some(l) = calendar::solar_to_lunar(ty, tm, *d) {
+            if l.day == 1 {
+                calendar::lunar_month_name(l.month, l.leap)
+            } else {
+                calendar::lunar_day_name(l.day)
+            }
+        } else {
+            String::new()
+        };
+
+        let num_color = if is_today {
+            accent
+        } else if hkey.is_some() {
+            holiday_color
+        } else if is_weekend {
+            weak
+        } else {
+            fg
+        };
+        painter.text(
+            egui::pos2(center.x, top + cell_h * 0.32),
+            egui::Align2::CENTER_CENTER,
+            d.to_string(),
+            egui::FontId::proportional(13.0),
+            num_color,
+        );
+        if !sub.is_empty() {
+            let sub_color = if hkey.is_some() { holiday_color } else { weak };
+            painter.text(
+                egui::pos2(center.x, top + cell_h * 0.72),
+                egui::Align2::CENTER_CENTER,
+                sub,
+                egui::FontId::proportional(9.0),
+                sub_color,
+            );
+        }
+        if calendar::is_makeup_workday(ty, tm, *d) {
+            painter.text(
+                egui::pos2(left + cell_w - 7.0, top + 7.0),
+                egui::Align2::CENTER_CENTER,
+                i18n::t(lang, "cal-makeup"),
+                egui::FontId::proportional(8.0),
+                makeup_color,
+            );
+        }
+    }
+}
+
+/// 密码页天气条：定位城市 + 从当天起 5 天（离线/失败静默不显示）。
+fn show_weather(
+    ui: &mut egui::Ui,
+    lang: Lang,
+    weather: &Option<(String, Vec<calendar::WeatherDay>)>,
+) {
+    let Some((city, days)) = weather else {
+        return;
+    };
+    if days.is_empty() {
+        return;
+    }
+    let parts: Vec<String> = days
+        .iter()
+        .map(|d| {
+            let md = d
+                .date
+                .get(5..10)
+                .unwrap_or(d.date.as_str())
+                .replace('-', "/");
+            format!(
+                "{md} {} {}°/{}°",
+                i18n::t(lang, calendar::weather_label_key(d.code)),
+                d.tmax,
+                d.tmin
+            )
+        })
+        .collect();
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(format!("{city} · {}", parts.join("   ")))
+            .weak()
+            .size(12.0),
+    );
 }
 
 /// 版本显示：补丁位为 0 时只显示 major.minor（0.9.0 → "0.9"）。
@@ -831,26 +1054,12 @@ fn display_version(pkg_version: &str) -> String {
     }
 }
 
-/// 天数（自 1970-01-01）→（年，月，日）。Howard Hinnant 的 civil 算法，
-/// 纯 std，无日期库依赖（build 阶段与运行时共用逻辑上的换算规则）。
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// 构建时间（unix 秒 → "YYYY-MM-DD HH:MM UTC"），纯 std 换算。
+/// 构建时间（unix 秒 → "YYYY-MM-DD HH:MM UTC"），纯 std 换算
+///（civil 换算用 `calendar::civil_from_days`，与农历/日历共用实现）。
 fn format_build_time_utc(epoch_secs: i64) -> String {
     let days = epoch_secs.div_euclid(86_400);
     let secs_of_day = epoch_secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
+    let (y, m, d) = calendar::civil_from_days(days);
     format!(
         "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
         secs_of_day / 3600,
@@ -860,9 +1069,13 @@ fn format_build_time_utc(epoch_secs: i64) -> String {
 
 /// 运行时依赖库名清单（build.rs 从 Cargo.toml 注入，逗号分隔）。
 fn dependency_list() -> Vec<&'static str> {
-    const FALLBACK: &str = "eframe,egui_extras,rusqlite,argon2,aes-gcm,rand,rfd,windows-sys";
+    const FALLBACK: &str =
+        "eframe,egui_extras,rusqlite,argon2,aes-gcm,rand,rfd,ureq,windows-sys";
     let raw = option_env!("GIT_PM_DEPENDENCIES").unwrap_or(FALLBACK);
-    raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 // ------------------------------------------------------ porcelain parsing
@@ -1094,21 +1307,21 @@ fn parse_svn_status_map(out: &str) -> HashMap<String, FileStatus> {
             continue;
         }
         let bytes = line.as_bytes();
-        let Some(&sc) = bytes
-            .iter()
-            .take(7)
-            .find(|b| {
-                matches!(
-                    **b,
-                    b'A' | b'M' | b'D' | b'R' | b'C' | b'G' | b'!' | b'?' | b'~' | b'I'
-                )
-            })
-        else {
+        let Some(&sc) = bytes.iter().take(7).find(|b| {
+            matches!(
+                **b,
+                b'A' | b'M' | b'D' | b'R' | b'C' | b'G' | b'!' | b'?' | b'~' | b'I'
+            )
+        }) else {
             continue;
         };
         // 前 8 列均为 ASCII（状态字符或空格），按字节切到第 8 列是安全边界；
         // 行长不足 9 列时退回取状态字符之后的剩余部分。
-        let field = if bytes.len() > 8 { &line[8..] } else { &line[1..] };
+        let field = if bytes.len() > 8 {
+            &line[8..]
+        } else {
+            &line[1..]
+        };
         let path = field.trim();
         if path.is_empty() {
             continue;
@@ -1174,7 +1387,10 @@ fn status_for_entry(
 /// `No commits yet on master`（老 git：`Initial commit on master`）；
 /// 分离 HEAD（`HEAD (no branch)`）或无头行返回 None。
 fn current_branch_from_porcelain(porcelain: &str) -> Option<String> {
-    let head = porcelain.lines().find_map(|l| l.strip_prefix("## "))?.trim();
+    let head = porcelain
+        .lines()
+        .find_map(|l| l.strip_prefix("## "))?
+        .trim();
     if head.starts_with("HEAD (no branch)") {
         return None;
     }
@@ -1241,10 +1457,17 @@ fn paint_file_status_icon(
         Some(FileStatus::Modified) | Some(FileStatus::Conflict) => {
             // !：竖笔 + 底部圆点。
             painter.line_segment(
-                [egui::pos2(c.x, c.y - r * 0.45), egui::pos2(c.x, c.y + r * 0.1)],
+                [
+                    egui::pos2(c.x, c.y - r * 0.45),
+                    egui::pos2(c.x, c.y + r * 0.1),
+                ],
                 stroke,
             );
-            painter.circle_filled(egui::pos2(c.x, c.y + r * 0.42), r * 0.13, egui::Color32::WHITE);
+            painter.circle_filled(
+                egui::pos2(c.x, c.y + r * 0.42),
+                r * 0.13,
+                egui::Color32::WHITE,
+            );
         }
         Some(FileStatus::Deleted) => {
             // ×：两笔交叉。
@@ -1472,11 +1695,7 @@ fn build_project_tree(paths: &[String], case_insensitive: bool) -> Vec<DirNode> 
 /// - 命中项的祖先目录一律保留，以维持树形层级；
 /// - 「未分组」节点（`key` 为空）的 label 是内部稳定 key，不参与目录
 ///   名匹配，只按项目名命中。
-fn filter_project_tree(
-    nodes: &[DirNode],
-    project_names: &[String],
-    query: &str,
-) -> Vec<DirNode> {
+fn filter_project_tree(nodes: &[DirNode], project_names: &[String], query: &str) -> Vec<DirNode> {
     let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return nodes.to_vec();
@@ -1488,11 +1707,7 @@ fn filter_project_tree(
 }
 
 /// 单个节点的递归过滤（[`filter_project_tree`] 的实现细节）。
-fn filter_tree_node(
-    node: &DirNode,
-    project_names: &[String],
-    needle: &str,
-) -> Option<DirNode> {
+fn filter_tree_node(node: &DirNode, project_names: &[String], needle: &str) -> Option<DirNode> {
     if !node.key.is_empty() && node.label.to_lowercase().contains(needle) {
         return Some(node.clone());
     }
@@ -1556,17 +1771,12 @@ fn paint_tree_arrow(ui: &egui::Ui, rect: egui::Rect, open: bool) {
     ));
 }
 
-
 /// 项目树工具栏：搜索框 + 清除按钮，返回输入框的响应（供调用方处理 Esc）。
 ///
 /// 注意：`SidePanel` 的宽度取自上一帧的内容宽度，因此本行必须恰好填满
 /// 可用宽度；若用「可用宽度 − 固定值」反推输入框宽度，会与面板宽度形成
 /// 逐帧反馈循环（输入字符后清除按钮出现，面板和输入框会不断变宽）。
-fn show_tree_search_toolbar(
-    ui: &mut egui::Ui,
-    search: &mut String,
-    lang: Lang,
-) -> egui::Response {
+fn show_tree_search_toolbar(ui: &mut egui::Ui, search: &mut String, lang: Lang) -> egui::Response {
     let mut response = None;
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(icons::ICON_SEARCH).weak());
@@ -1755,6 +1965,15 @@ pub struct GitPmApp {
     /// 密码页首帧 / 出错后重新聚焦密码框的待办标记（一次性）。
     focus_setup_pw1: bool,
     focus_unlock_pw: bool,
+    // 密码页日历/天气：天气按天缓存（gitpm-weather.json），当天无缓存
+    // 数据时每会话至多联网一次；离线/失败静默（不显示天气条）。
+    /// 天气数据（城市 + 逐日预报）；None = 尚未获取或获取失败。
+    weather: Option<(String, Vec<calendar::WeatherDay>)>,
+    /// 本会话是否已做过缓存检查（保证联网至多发起一次）。
+    weather_checked: bool,
+    /// Cloned into the weather worker thread.
+    weather_tx: mpsc::Sender<WeatherMsg>,
+    weather_rx: mpsc::Receiver<WeatherMsg>,
     gen_opts: GenOptions,
     /// `false` = 明文显示生成结果（默认，可选中复制）；`true` = 用 `•` 遮蔽显示。
     gen_masked: bool,
@@ -1770,6 +1989,7 @@ impl GitPmApp {
         let (result_tx, result_rx) = mpsc::channel();
         let (loc_tx, loc_rx) = mpsc::channel();
         let (scan_tx, scan_rx) = mpsc::channel();
+        let (weather_tx, weather_rx) = mpsc::channel();
         let mut app = Self {
             conn: None,
             open_error: None,
@@ -1844,6 +2064,10 @@ impl GitPmApp {
             show_about_window: false,
             focus_setup_pw1: true,
             focus_unlock_pw: true,
+            weather: None,
+            weather_checked: false,
+            weather_tx,
+            weather_rx,
             gen_opts: GenOptions::default(),
             gen_masked: false,
             gen_result: String::new(),
@@ -1891,11 +2115,8 @@ impl GitPmApp {
                     Err(e) => {
                         // Cosmetic only; keep any more important startup error.
                         if app.error.is_none() {
-                            app.error = Some(tf(
-                                app.lang,
-                                "err-read-theme",
-                                &[("err", &e.to_string())],
-                            ));
+                            app.error =
+                                Some(tf(app.lang, "err-read-theme", &[("err", &e.to_string())]));
                         }
                     }
                 }
@@ -1927,8 +2148,50 @@ impl GitPmApp {
 
     // ---------------------------------------------------------------- setup
 
+    /// 密码页天气数据准备：优先命中当天缓存（gitpm-weather.json）；
+    /// 无当天数据才联网一次（每会话至多一次），失败静默。
+    fn prepare_weather(&mut self) {
+        if self.weather_checked {
+            self.drain_weather();
+            return;
+        }
+        self.weather_checked = true;
+        let today = today_string();
+        if let Some(c) = std::fs::read_to_string(WEATHER_CACHE_PATH)
+            .ok()
+            .and_then(|s| calendar::parse_weather_cache(&s))
+            .filter(|c| c.date == today)
+        {
+            self.weather = Some((c.city, c.days));
+            return;
+        }
+        let tx = self.weather_tx.clone();
+        std::thread::spawn(move || {
+            if let Some(c) = calendar::fetch_weather_online(&today) {
+                let _ = tx.send(WeatherMsg {
+                    city: c.city,
+                    days: c.days,
+                });
+            }
+        });
+    }
+
+    /// 收取后台天气结果并写回按天缓存（下一天才需要再次联网）。
+    fn drain_weather(&mut self) {
+        while let Ok(msg) = self.weather_rx.try_recv() {
+            let cache = calendar::WeatherCache {
+                date: today_string(),
+                city: msg.city.clone(),
+                days: msg.days.clone(),
+            };
+            let _ = std::fs::write(WEATHER_CACHE_PATH, calendar::weather_cache_json(&cache));
+            self.weather = Some((msg.city, msg.days));
+        }
+    }
+
     fn show_setup(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
+        self.prepare_weather();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(64.0);
@@ -1974,6 +2237,10 @@ impl GitPmApp {
                     self.submit_setup();
                 }
                 self.show_error(ui);
+                // 日历 + 农历 + 假期 + 天气（离线静默）。
+                ui.add_space(16.0);
+                show_calendar(ui, lang);
+                show_weather(ui, lang, &self.weather);
             });
         });
     }
@@ -2011,14 +2278,21 @@ impl GitPmApp {
             }
             Ok(None) => {}
             Err(e) => {
-                self.error =
-                    Some(tf(self.lang, "err-read-vault-state", &[("err", &e.to_string())]));
+                self.error = Some(tf(
+                    self.lang,
+                    "err-read-vault-state",
+                    &[("err", &e.to_string())],
+                ));
                 return;
             }
         }
 
         if let Err(e) = crypto::setup_master(conn, &self.setup_pw1) {
-            self.error = Some(tf(self.lang, "err-setup-master", &[("err", &e.to_string())]));
+            self.error = Some(tf(
+                self.lang,
+                "err-setup-master",
+                &[("err", &e.to_string())],
+            ));
             return;
         }
         // setup_master does not hand back keys; unlock to start the session.
@@ -2030,8 +2304,11 @@ impl GitPmApp {
                 self.enter_main();
             }
             Err(e) => {
-                self.error =
-                    Some(tf(self.lang, "err-unlock-new-vault", &[("err", &e.to_string())]))
+                self.error = Some(tf(
+                    self.lang,
+                    "err-unlock-new-vault",
+                    &[("err", &e.to_string())],
+                ))
             }
         }
     }
@@ -2040,6 +2317,7 @@ impl GitPmApp {
 
     fn show_unlock(&mut self, ctx: &egui::Context) {
         let lang = self.lang;
+        self.prepare_weather();
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(80.0);
@@ -2068,12 +2346,19 @@ impl GitPmApp {
                     field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(12.0);
                 let clicked = ui
-                    .add_sized([FIELD_WIDTH, 32.0], egui::Button::new(i18n::t(lang, "btn-unlock")))
+                    .add_sized(
+                        [FIELD_WIDTH, 32.0],
+                        egui::Button::new(i18n::t(lang, "btn-unlock")),
+                    )
                     .clicked();
                 if clicked || pressed_enter {
                     self.submit_unlock();
                 }
                 self.show_error(ui);
+                // 日历 + 农历 + 假期 + 天气（离线静默）。
+                ui.add_space(16.0);
+                show_calendar(ui, lang);
+                show_weather(ui, lang, &self.weather);
             });
         });
     }
@@ -2179,8 +2464,7 @@ impl GitPmApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(
-                    egui::RichText::new("LocalRepoManager")
-                        .color(ui.visuals().hyperlink_color),
+                    egui::RichText::new("LocalRepoManager").color(ui.visuals().hyperlink_color),
                 );
                 ui.separator();
                 if ui
@@ -2272,7 +2556,10 @@ impl GitPmApp {
                 }
             });
             ui.menu_button(i18n::t(lang, "menu-tools"), |ui| {
-                if ui.button(i18n::t(lang, "tool-password-generator")).clicked() {
+                if ui
+                    .button(i18n::t(lang, "tool-password-generator"))
+                    .clicked()
+                {
                     open_generator = true;
                 }
             });
@@ -2414,10 +2701,14 @@ impl GitPmApp {
                         .filter(|(_, _, _, _, group)| group.is_empty())
                         .cloned()
                         .collect();
-                    let paths: Vec<String> =
-                        ungrouped_rows.iter().map(|(_, _, path, _, _)| path.clone()).collect();
-                    let names: Vec<String> =
-                        ungrouped_rows.iter().map(|(_, name, _, _, _)| name.clone()).collect();
+                    let paths: Vec<String> = ungrouped_rows
+                        .iter()
+                        .map(|(_, _, path, _, _)| path.clone())
+                        .collect();
+                    let names: Vec<String> = ungrouped_rows
+                        .iter()
+                        .map(|(_, name, _, _, _)| name.clone())
+                        .collect();
                     let full_tree = build_project_tree(&paths, cfg!(windows));
                     let tree = if searching {
                         filter_project_tree(&full_tree, &names, &self.tree_search)
@@ -2473,7 +2764,12 @@ impl GitPmApp {
     /// 缩进处，子目录与直属项目各缩进 2 个字符宽。目录节点缺省展开，
     /// 点击箭头或目录名切换折叠态（`collapsed_tree_dirs` 会话内记忆）。
     fn show_tree_node(&mut self, ui: &mut egui::Ui, node: &DirNode, depth: usize, ctx: &TreeCtx) {
-        let TreeCtx { rows, group_names, lang, char_w } = *ctx;
+        let TreeCtx {
+            rows,
+            group_names,
+            lang,
+            char_w,
+        } = *ctx;
         let indent = depth as f32 * 2.0 * char_w;
         // 搜索期间强制展开全部命中路径；折叠记忆保留，清空搜索后恢复。
         let searching = !self.tree_search.trim().is_empty();
@@ -2516,13 +2812,9 @@ impl GitPmApp {
                 egui::Sense::click()
             };
             let name_resp = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(title)
-                        .strong()
-                        .color(title_color),
-                )
-                .sense(name_sense)
-                .truncate(),
+                egui::Label::new(egui::RichText::new(title).strong().color(title_color))
+                    .sense(name_sense)
+                    .truncate(),
             );
             if !searching && (arrow_resp.clicked() || name_resp.clicked()) {
                 toggle = true;
@@ -2909,8 +3201,18 @@ impl GitPmApp {
         if is_svn {
             return;
         }
-        show_section(ui, lang, i18n::t(lang, "section-branches"), snapshot.branches.as_ref());
-        show_section(ui, lang, i18n::t(lang, "section-tags"), snapshot.tags.as_ref());
+        show_section(
+            ui,
+            lang,
+            i18n::t(lang, "section-branches"),
+            snapshot.branches.as_ref(),
+        );
+        show_section(
+            ui,
+            lang,
+            i18n::t(lang, "section-tags"),
+            snapshot.tags.as_ref(),
+        );
     }
 
     /// Commit 消息输入框 + Commit 按钮（空消息禁用；busy 期间禁用）。
@@ -2986,11 +3288,7 @@ impl GitPmApp {
         if ui
             .add_enabled(
                 can_tag,
-                egui::Button::new(format!(
-                    "{} {}",
-                    icons::ICON_TAG,
-                    i18n::t(lang, "btn-tag")
-                )),
+                egui::Button::new(format!("{} {}", icons::ICON_TAG, i18n::t(lang, "btn-tag"))),
             )
             .clicked()
         {
@@ -3047,8 +3345,7 @@ impl GitPmApp {
             Err(e) => {
                 self.browser_path = Some(root.to_path_buf());
                 self.browser_entries = Vec::new();
-                self.browser_err =
-                    Some(tf(self.lang, "err-read-dir", &[("err", &e.to_string())]));
+                self.browser_err = Some(tf(self.lang, "err-read-dir", &[("err", &e.to_string())]));
             }
         }
     }
@@ -3063,8 +3360,7 @@ impl GitPmApp {
                 self.browser_err = None;
             }
             Err(e) => {
-                self.browser_err =
-                    Some(tf(self.lang, "err-enter-dir", &[("err", &e.to_string())]))
+                self.browser_err = Some(tf(self.lang, "err-enter-dir", &[("err", &e.to_string())]))
             }
         }
     }
@@ -3176,7 +3472,12 @@ impl GitPmApp {
             .max_scroll_height(f32::INFINITY)
             .resizable(true)
             // 名称列占大头并裁剪过长文件名；其余列窄一些。
-            .column(Column::initial(240.0).resizable(true).clip(true).at_least(80.0))
+            .column(
+                Column::initial(240.0)
+                    .resizable(true)
+                    .clip(true)
+                    .at_least(80.0),
+            )
             .column(Column::initial(90.0).resizable(true).at_least(40.0))
             .column(Column::initial(90.0).resizable(true).at_least(40.0))
             .column(Column::initial(130.0).resizable(true).at_least(60.0))
@@ -3228,10 +3529,8 @@ impl GitPmApp {
                         // 状态图标：有状态数据时每行都画（无变更 = 绿勾）；
                         // 无数据（状态尚未加载）时不画，避免误导。
                         let icon_resp = if has_status_data {
-                            let (icon_rect, icon_r) = ui.allocate_exact_size(
-                                egui::vec2(16.0, BROWSER_ROW_HEIGHT),
-                                sense,
-                            );
+                            let (icon_rect, icon_r) =
+                                ui.allocate_exact_size(egui::vec2(16.0, BROWSER_ROW_HEIGHT), sense);
                             paint_file_status_icon(ui, icon_rect, entry_status, dark_theme);
                             let icon_r = if let Some(st) = entry_status {
                                 icon_r.on_hover_text(status_legend_text(lang, st))
@@ -3273,7 +3572,9 @@ impl GitPmApp {
                     let (_, time_resp) = row.col(|ui| {
                         ui.add(
                             egui::Label::new(dim(egui::RichText::new(
-                                modified.as_deref().unwrap_or(i18n::t(lang, "placeholder-dash")),
+                                modified
+                                    .as_deref()
+                                    .unwrap_or(i18n::t(lang, "placeholder-dash")),
                             )))
                             .sense(sense),
                         );
@@ -3285,8 +3586,7 @@ impl GitPmApp {
                     if *is_dir {
                         // 表格整格响应默认只有 hover 感应，因此沿用各格内
                         // Label 的响应并集来判定「点击行内任意位置进入」。
-                        let cells =
-                            [name_resp, Some(type_resp), Some(size_resp), Some(time_resp)];
+                        let cells = [name_resp, Some(type_resp), Some(size_resp), Some(time_resp)];
                         if let Some(row_resp) =
                             cells.into_iter().flatten().reduce(|acc, r| acc.union(r))
                         {
@@ -3309,8 +3609,7 @@ impl GitPmApp {
                     } else {
                         // 文件行：点击（文本文件）用编辑器/默认程序打开；
                         // 右键菜单对任意文件可用。
-                        let cells =
-                            [name_resp, Some(type_resp), Some(size_resp), Some(time_resp)];
+                        let cells = [name_resp, Some(type_resp), Some(size_resp), Some(time_resp)];
                         if let Some(row_resp) =
                             cells.into_iter().flatten().reduce(|acc, r| acc.union(r))
                         {
@@ -3518,11 +3817,9 @@ impl GitPmApp {
                         added += 1;
                         lines.push(tf(self.lang, "scan-added", &[("path", &path_str)]));
                     }
-                    Err(e) => lines.push(tf(
-                        self.lang,
-                        "err-add-project",
-                        &[("err", &e.to_string())],
-                    )),
+                    Err(e) => {
+                        lines.push(tf(self.lang, "err-add-project", &[("err", &e.to_string())]))
+                    }
                 }
             }
             if outcome.found.is_empty() {
@@ -3562,7 +3859,11 @@ impl GitPmApp {
                     .join("\n");
                 self.log.push(LogEntry {
                     ok: false,
-                    title: tf(self.lang, "log-scan-error-title", &[("root", &root_display)]),
+                    title: tf(
+                        self.lang,
+                        "log-scan-error-title",
+                        &[("root", &root_display)],
+                    ),
                     text: err_text,
                 });
             }
@@ -3688,7 +3989,10 @@ impl GitPmApp {
         }
         if let Ok(out) = &result.output {
             if out.ok() {
-                let entry = self.status_cache.entry(project_id).or_insert_with(CachedStatus::empty);
+                let entry = self
+                    .status_cache
+                    .entry(project_id)
+                    .or_insert_with(CachedStatus::empty);
                 match part {
                     StatusPart::Status => entry.porcelain = git_output_text(self.lang, out),
                     StatusPart::Branches => entry.branches = output_lines(out),
@@ -3789,7 +4093,11 @@ impl GitPmApp {
                 return;
             }
             let send = |kind: ResultKind, output: std::io::Result<git::GitOutput>| {
-                let _ = tx.send(GitResult { project_id, kind, output });
+                let _ = tx.send(GitResult {
+                    project_id,
+                    kind,
+                    output,
+                });
             };
             send(ResultKind::Status, git::status_porcelain(&path));
             send(ResultKind::BranchList, git::branch_list(&path));
@@ -3819,7 +4127,11 @@ impl GitPmApp {
     /// operation arrives (project id must match so a stale message cannot
     /// cut short a newer operation).
     fn clear_busy_if(&mut self, project_id: i64) {
-        if self.busy.as_ref().is_some_and(|op| op.project_id == project_id) {
+        if self
+            .busy
+            .as_ref()
+            .is_some_and(|op| op.project_id == project_id)
+        {
             self.busy = None;
         }
     }
@@ -3884,7 +4196,11 @@ impl GitPmApp {
         let label = format!("git add -A + git commit -m {message}");
         std::thread::spawn(move || {
             let output = git::commit_all(&path, &message);
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Commit(label), output });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Commit(label),
+                output,
+            });
         });
     }
 
@@ -3956,7 +4272,11 @@ impl GitPmApp {
                 }
                 None => svn::commit_all(&path, &message),
             };
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Commit(label), output });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Commit(label),
+                output,
+            });
         });
     }
 
@@ -3984,7 +4304,11 @@ impl GitPmApp {
                 Ok(out) if out.ok() => out.stdout.trim().to_string(),
                 _ => String::new(),
             };
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Head, output: head });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Head,
+                output: head,
+            });
             if branch.is_empty() {
                 // Detached HEAD or git failure: abort like the old synchronous
                 // flow, with the same message carried as a synthesized output.
@@ -4040,7 +4364,11 @@ impl GitPmApp {
             );
             let output = git::run(&path, &["pull", &auth.url, &branch])
                 .map(|out| redact_output(out, &auth.redact_pairs()));
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Pull(label), output });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Pull(label),
+                output,
+            });
         });
     }
 
@@ -4068,7 +4396,11 @@ impl GitPmApp {
                 Ok(out) if out.ok() => out.stdout.trim().to_string(),
                 _ => String::new(),
             };
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Head, output: head });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Head,
+                output: head,
+            });
             if branch.is_empty() {
                 let output = Ok(git::GitOutput {
                     code: 1,
@@ -4118,7 +4450,11 @@ impl GitPmApp {
             );
             let output = git::push(&path, &auth.url, &branch)
                 .map(|out| redact_output(out, &auth.redact_pairs()));
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Push(label), output });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Push(label),
+                output,
+            });
         });
     }
 
@@ -4171,70 +4507,69 @@ impl GitPmApp {
         let busy = self.busy.is_some();
         let no_remotes = self.push_remotes.is_empty();
         let mut open = self.show_push_dialog;
-        egui::Window::new(tf(
-            lang,
-            "push-dialog-title",
-            &[("name", &project_name)],
-        ))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.label(i18n::t(lang, "push-dialog-intro"));
-            ui.add_space(6.0);
-            if let Some(err) = &self.push_remotes_error {
-                ui.colored_label(egui::Color32::RED, err);
-            } else if no_remotes {
-                ui.label(i18n::t(lang, "push-no-remotes"));
-            } else {
-                egui::ComboBox::from_label(i18n::t(lang, "push-remote-label"))
-                    .selected_text(
-                        self.push_remotes
-                            .get(self.push_remote_sel)
-                            .map(String::as_str)
-                            .unwrap_or_default(),
-                    )
-                    .show_ui(ui, |ui| {
-                        for (idx, remote) in self.push_remotes.iter().enumerate() {
-                            ui.selectable_value(&mut self.push_remote_sel, idx, remote);
-                        }
-                    });
-            }
-            ui.add_space(6.0);
-            ui.add_sized(
-                [DIALOG_FIELD_WIDTH, 22.0],
-                egui::TextEdit::singleline(&mut self.push_branch)
-                    .hint_text(i18n::t(lang, "hint-push-branch")),
-            );
-            ui.checkbox(&mut self.push_set_upstream, i18n::t(lang, "push-set-upstream"));
-            if let Some(err) = &self.push_error {
+        egui::Window::new(tf(lang, "push-dialog-title", &[("name", &project_name)]))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(i18n::t(lang, "push-dialog-intro"));
                 ui.add_space(6.0);
-                ui.colored_label(egui::Color32::RED, err);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(i18n::t(lang, "btn-cancel")).clicked() {
-                    self.close_push_dialog();
+                if let Some(err) = &self.push_remotes_error {
+                    ui.colored_label(egui::Color32::RED, err);
+                } else if no_remotes {
+                    ui.label(i18n::t(lang, "push-no-remotes"));
+                } else {
+                    egui::ComboBox::from_label(i18n::t(lang, "push-remote-label"))
+                        .selected_text(
+                            self.push_remotes
+                                .get(self.push_remote_sel)
+                                .map(String::as_str)
+                                .unwrap_or_default(),
+                        )
+                        .show_ui(ui, |ui| {
+                            for (idx, remote) in self.push_remotes.iter().enumerate() {
+                                ui.selectable_value(&mut self.push_remote_sel, idx, remote);
+                            }
+                        });
                 }
-                let can_push = !busy
-                    && !no_remotes
-                    && !self.push_branch.trim().is_empty()
-                    && self.push_remotes_error.is_none();
-                if ui
-                    .add_enabled(
-                        can_push,
-                        egui::Button::new(format!(
-                            "{} {}",
-                            icons::ICON_PUSH,
-                            i18n::t(lang, "btn-push-go")
-                        )),
-                    )
-                    .clicked()
-                {
-                    self.submit_push_dialog();
+                ui.add_space(6.0);
+                ui.add_sized(
+                    [DIALOG_FIELD_WIDTH, 22.0],
+                    egui::TextEdit::singleline(&mut self.push_branch)
+                        .hint_text(i18n::t(lang, "hint-push-branch")),
+                );
+                ui.checkbox(
+                    &mut self.push_set_upstream,
+                    i18n::t(lang, "push-set-upstream"),
+                );
+                if let Some(err) = &self.push_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::RED, err);
                 }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(i18n::t(lang, "btn-cancel")).clicked() {
+                        self.close_push_dialog();
+                    }
+                    let can_push = !busy
+                        && !no_remotes
+                        && !self.push_branch.trim().is_empty()
+                        && self.push_remotes_error.is_none();
+                    if ui
+                        .add_enabled(
+                            can_push,
+                            egui::Button::new(format!(
+                                "{} {}",
+                                icons::ICON_PUSH,
+                                i18n::t(lang, "btn-push-go")
+                            )),
+                        )
+                        .clicked()
+                    {
+                        self.submit_push_dialog();
+                    }
+                });
             });
-        });
         // Closed via the window's X button.
         if !open {
             self.close_push_dialog();
@@ -4327,15 +4662,19 @@ impl GitPmApp {
             } else {
                 vec!["push", &auth.url, &branch]
             };
-            let mut output = git::run(&path, &args)
-                .map(|out| redact_output(out, &auth.redact_pairs()));
+            let mut output =
+                git::run(&path, &args).map(|out| redact_output(out, &auth.redact_pairs()));
             // 注入凭据 + `-u`：git 推送成功会把含明文凭据的注入 URL 持久化
             // 写入 `.git/config` 的 `branch.<branch>.remote`；必须在 send
             // 结果之前用真实 remote 名覆盖，缩短凭据落盘窗口。
             if push_needs_upstream_restore(true, set_upstream) {
                 output = restore_upstream_remote(output, &path, &remote, &branch, lang, &auth);
             }
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::PushTo(label), output });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::PushTo(label),
+                output,
+            });
         });
     }
 
@@ -4351,8 +4690,12 @@ impl GitPmApp {
         let Some(project) = self.selected_project().cloned() else {
             return; // 按钮仅在选中项目后可见；防御性兜底
         };
-        match svn::fetch_history_page(Path::new(&project.path), 0, HISTORY_FIRST_PAGE, &project.vcs)
-        {
+        match svn::fetch_history_page(
+            Path::new(&project.path),
+            0,
+            HISTORY_FIRST_PAGE,
+            &project.vcs,
+        ) {
             Ok(commits) => {
                 if commits.len() < HISTORY_FIRST_PAGE {
                     self.history_exhausted = true;
@@ -4408,39 +4751,35 @@ impl GitPmApp {
         };
         let exhausted = self.history_exhausted;
         let mut open = self.show_history_window;
-        egui::Window::new(tf(
-            lang,
-            "history-title",
-            &[("name", &project_name)],
-        ))
-        .collapsible(false)
-        .default_width(560.0)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            if let Some(err) = &self.history_error {
-                ui.colored_label(egui::Color32::RED, err);
-                ui.add_space(4.0);
-            }
-            if self.history_commits.is_empty() {
-                if self.history_error.is_none() {
-                    ui.label(i18n::t(lang, "no-commits"));
+        egui::Window::new(tf(lang, "history-title", &[("name", &project_name)]))
+            .collapsible(false)
+            .default_width(560.0)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                if let Some(err) = &self.history_error {
+                    ui.colored_label(egui::Color32::RED, err);
+                    ui.add_space(4.0);
                 }
-            } else {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .max_height(360.0)
-                    .show(ui, |ui| {
-                        egui::Grid::new("history_grid")
-                            .striped(true)
-                            .num_columns(4)
-                            .spacing(egui::vec2(16.0, 4.0))
-                            .max_col_width(360.0)
-                            .show(ui, |ui| {
-                                ui.strong(i18n::t(lang, "col-hash"));
-                                ui.strong(i18n::t(lang, "col-author"));
-                                ui.strong(i18n::t(lang, "col-date"));
-                                ui.strong(i18n::t(lang, "col-subject"));
-                                ui.end_row();
+                if self.history_commits.is_empty() {
+                    if self.history_error.is_none() {
+                        ui.label(i18n::t(lang, "no-commits"));
+                    }
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            egui::Grid::new("history_grid")
+                                .striped(true)
+                                .num_columns(4)
+                                .spacing(egui::vec2(16.0, 4.0))
+                                .max_col_width(360.0)
+                                .show(ui, |ui| {
+                                    ui.strong(i18n::t(lang, "col-hash"));
+                                    ui.strong(i18n::t(lang, "col-author"));
+                                    ui.strong(i18n::t(lang, "col-date"));
+                                    ui.strong(i18n::t(lang, "col-subject"));
+                                    ui.end_row();
                                     for commit in &self.history_commits {
                                         let short = commit.hash.get(..8).unwrap_or(&commit.hash);
                                         ui.add(
@@ -4472,7 +4811,10 @@ impl GitPmApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!exhausted, egui::Button::new(i18n::t(lang, "btn-load-more")))
+                        .add_enabled(
+                            !exhausted,
+                            egui::Button::new(i18n::t(lang, "btn-load-more")),
+                        )
                         .clicked()
                     {
                         self.history_load_more();
@@ -4563,7 +4905,11 @@ impl GitPmApp {
         let project_id = project.id;
         std::thread::spawn(move || {
             let output = git::create_tag(&path, &name, message.as_deref());
-            let _ = tx.send(GitResult { project_id, kind: ResultKind::Tag(label), output });
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Tag(label),
+                output,
+            });
         });
     }
 
@@ -4621,7 +4967,11 @@ impl GitPmApp {
                 self.projects = projects;
             }
             Err(e) => {
-                self.error = Some(tf(self.lang, "err-list-projects", &[("err", &e.to_string())]))
+                self.error = Some(tf(
+                    self.lang,
+                    "err-list-projects",
+                    &[("err", &e.to_string())],
+                ))
             }
         }
     }
@@ -4673,7 +5023,9 @@ impl GitPmApp {
     fn open_group_rename_dialog(&mut self, old: &str) {
         self.group_dialog_text = old.to_string();
         self.group_dialog_error = None;
-        self.group_dialog = Some(GroupDialogAction::Rename { old: old.to_string() });
+        self.group_dialog = Some(GroupDialogAction::Rename {
+            old: old.to_string(),
+        });
     }
 
     fn close_group_dialog(&mut self) {
@@ -4753,7 +5105,11 @@ impl GitPmApp {
     /// 成功/失败都写入底部输出区。
     fn open_in_editor(&mut self, path: &Path) {
         let lang = self.lang;
-        let title = tf(lang, "log-editor-title", &[("path", &path.display().to_string())]);
+        let title = tf(
+            lang,
+            "log-editor-title",
+            &[("path", &path.display().to_string())],
+        );
         let file = path.display().to_string();
         let (program, args) = match self.text_editor.clone() {
             Some(cmd) => match parse_editor_command(&cmd, &file) {
@@ -4776,7 +5132,11 @@ impl GitPmApp {
                     Some(cmd) => cmd.clone(),
                     None => i18n::t(lang, "editor-default-used").to_string(),
                 };
-                self.log.push(LogEntry { ok: true, title, text });
+                self.log.push(LogEntry {
+                    ok: true,
+                    title,
+                    text,
+                });
             }
             Err(e) => self.log.push(LogEntry {
                 ok: false,
@@ -4791,7 +5151,11 @@ impl GitPmApp {
     /// （explorer /select）；结果写入底部输出区。
     fn reveal_in_explorer(&mut self, path: &Path) {
         let lang = self.lang;
-        let title = tf(lang, "log-reveal-title", &[("path", &path.display().to_string())]);
+        let title = tf(
+            lang,
+            "log-reveal-title",
+            &[("path", &path.display().to_string())],
+        );
         let (program, args) = explorer_reveal_command(path);
         match std::process::Command::new(&program).args(&args).spawn() {
             Ok(_child) => self.log.push(LogEntry {
@@ -4874,7 +5238,10 @@ impl GitPmApp {
         };
         match result {
             Ok(_) => self.close_group_dialog(),
-            Err(e) => self.group_dialog_error = Some(tf(self.lang, "err-group-save", &[("err", &e.to_string())])),
+            Err(e) => {
+                self.group_dialog_error =
+                    Some(tf(self.lang, "err-group-save", &[("err", &e.to_string())]))
+            }
         }
         if self.group_dialog.is_none() {
             self.reload_projects();
@@ -4914,8 +5281,11 @@ impl GitPmApp {
                 }
             }
             Err(e) => {
-                self.error =
-                    Some(tf(self.lang, "err-list-projects", &[("err", &e.to_string())]));
+                self.error = Some(tf(
+                    self.lang,
+                    "err-list-projects",
+                    &[("err", &e.to_string())],
+                ));
                 return;
             }
         }
@@ -4940,8 +5310,11 @@ impl GitPmApp {
                 self.reload_projects();
             }
             Err(e) => {
-                self.error =
-                    Some(tf(self.lang, "err-remove-project", &[("err", &e.to_string())]));
+                self.error = Some(tf(
+                    self.lang,
+                    "err-remove-project",
+                    &[("err", &e.to_string())],
+                ));
             }
         }
     }
@@ -5057,8 +5430,11 @@ impl GitPmApp {
 
         // 查重：目标目录不存在，且不在项目列表中。
         if target.exists() {
-            self.clone_error =
-                Some(tf(self.lang, "err-clone-target-exists", &[("path", &target_str)]));
+            self.clone_error = Some(tf(
+                self.lang,
+                "err-clone-target-exists",
+                &[("path", &target_str)],
+            ));
             return;
         }
         {
@@ -5078,8 +5454,11 @@ impl GitPmApp {
                     }
                 }
                 Err(e) => {
-                    self.clone_error =
-                        Some(tf(self.lang, "err-list-projects", &[("err", &e.to_string())]));
+                    self.clone_error = Some(tf(
+                        self.lang,
+                        "err-list-projects",
+                        &[("err", &e.to_string())],
+                    ));
                     return;
                 }
             }
@@ -5089,8 +5468,7 @@ impl GitPmApp {
         match git::clone_repo(&url, &target) {
             Err(e) => {
                 self.log_git_error(&label, &e);
-                self.clone_error =
-                    Some(tf(self.lang, "err-git-run", &[("err", &e.to_string())]));
+                self.clone_error = Some(tf(self.lang, "err-git-run", &[("err", &e.to_string())]));
             }
             Ok(out) => {
                 self.log_git_output(&label, &out);
@@ -5151,57 +5529,53 @@ impl GitPmApp {
             return;
         };
         let mut open = self.show_cred_dialog;
-        egui::Window::new(tf(
-            lang,
-            "cred-dialog-title",
-            &[("name", &project_name)],
-        ))
-        .collapsible(false)
-        .resizable(false)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.label(i18n::t(lang, "cred-intro"));
-            ui.add_space(6.0);
-            ui.add_sized(
-                [DIALOG_FIELD_WIDTH, 22.0],
-                egui::TextEdit::singleline(&mut self.cred_label)
-                    .hint_text(i18n::t(lang, "hint-cred-label")),
-            );
-            ui.add_space(6.0);
-            ui.add_sized(
-                [DIALOG_FIELD_WIDTH, 22.0],
-                egui::TextEdit::singleline(&mut self.cred_user)
-                    .hint_text(i18n::t(lang, "hint-username")),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [DIALOG_FIELD_WIDTH - 80.0, 22.0],
-                    egui::TextEdit::singleline(&mut self.cred_pass)
-                        .password(true)
-                        .hint_text(i18n::t(lang, "hint-password")),
-                );
-                if ui.button(i18n::t(lang, "btn-generate")).clicked() {
-                    self.open_gen_dialog();
-                }
-            });
-            if let Some(err) = &self.cred_error {
+        egui::Window::new(tf(lang, "cred-dialog-title", &[("name", &project_name)]))
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.label(i18n::t(lang, "cred-intro"));
                 ui.add_space(6.0);
-                ui.colored_label(egui::Color32::RED, err);
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button(i18n::t(lang, "btn-close")).clicked() {
-                    self.close_cred_dialog();
+                ui.add_sized(
+                    [DIALOG_FIELD_WIDTH, 22.0],
+                    egui::TextEdit::singleline(&mut self.cred_label)
+                        .hint_text(i18n::t(lang, "hint-cred-label")),
+                );
+                ui.add_space(6.0);
+                ui.add_sized(
+                    [DIALOG_FIELD_WIDTH, 22.0],
+                    egui::TextEdit::singleline(&mut self.cred_user)
+                        .hint_text(i18n::t(lang, "hint-username")),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [DIALOG_FIELD_WIDTH - 80.0, 22.0],
+                        egui::TextEdit::singleline(&mut self.cred_pass)
+                            .password(true)
+                            .hint_text(i18n::t(lang, "hint-password")),
+                    );
+                    if ui.button(i18n::t(lang, "btn-generate")).clicked() {
+                        self.open_gen_dialog();
+                    }
+                });
+                if let Some(err) = &self.cred_error {
+                    ui.add_space(6.0);
+                    ui.colored_label(egui::Color32::RED, err);
                 }
-                if ui.button(i18n::t(lang, "btn-delete-credential")).clicked() {
-                    self.delete_credential();
-                }
-                if ui.button(i18n::t(lang, "btn-save")).clicked() {
-                    self.save_credential();
-                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(i18n::t(lang, "btn-close")).clicked() {
+                        self.close_cred_dialog();
+                    }
+                    if ui.button(i18n::t(lang, "btn-delete-credential")).clicked() {
+                        self.delete_credential();
+                    }
+                    if ui.button(i18n::t(lang, "btn-save")).clicked() {
+                        self.save_credential();
+                    }
+                });
             });
-        });
         // Closed via the window's X button.
         if !open {
             self.close_cred_dialog();
@@ -5234,8 +5608,11 @@ impl GitPmApp {
         match db::store_credential(conn, keys, project_id, &label, &secret) {
             Ok(()) => self.close_cred_dialog(),
             Err(e) => {
-                self.cred_error =
-                    Some(tf(self.lang, "err-save-credential", &[("err", &e.to_string())]))
+                self.cred_error = Some(tf(
+                    self.lang,
+                    "err-save-credential",
+                    &[("err", &e.to_string())],
+                ))
             }
         }
     }
@@ -5390,11 +5767,7 @@ impl GitPmApp {
                         self.log.push(LogEntry {
                             ok: false,
                             title: i18n::t(self.lang, "log-master-changed-key-fail").to_string(),
-                            text: tf(
-                                self.lang,
-                                "log-restart-needed",
-                                &[("err", &e.to_string())],
-                            ),
+                            text: tf(self.lang, "log-restart-needed", &[("err", &e.to_string())]),
                         });
                         self.trim_log();
                         self.close_pw_change_dialog();
@@ -5402,8 +5775,11 @@ impl GitPmApp {
                 }
             }
             Err(e) => {
-                self.pw_error =
-                    Some(tf(self.lang, "err-change-master-password", &[("err", &e.to_string())]))
+                self.pw_error = Some(tf(
+                    self.lang,
+                    "err-change-master-password",
+                    &[("err", &e.to_string())],
+                ))
             }
         }
     }
@@ -5447,10 +5823,7 @@ impl GitPmApp {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
                 let rows = [
-                    (
-                        "about-version",
-                        display_version(env!("CARGO_PKG_VERSION")),
-                    ),
+                    ("about-version", display_version(env!("CARGO_PKG_VERSION"))),
                     ("about-build-time", format_build_time_utc(build_epoch)),
                 ];
                 for (key, value) in rows {
@@ -5460,9 +5833,7 @@ impl GitPmApp {
                     });
                 }
                 ui.horizontal_top(|ui| {
-                    ui.label(
-                        egui::RichText::new(i18n::t(lang, "about-dependencies")).strong(),
-                    );
+                    ui.label(egui::RichText::new(i18n::t(lang, "about-dependencies")).strong());
                     ui.label(dependency_list().join(", "));
                 });
                 ui.horizontal_top(|ui| {
@@ -5539,8 +5910,7 @@ impl GitPmApp {
     fn show_generator_ui(&mut self, ui: &mut egui::Ui, window: GenWindow) {
         let lang = self.lang;
         ui.add(
-            egui::Slider::new(&mut self.gen_opts.length, 8..=64)
-                .text(i18n::t(lang, "gen-length")),
+            egui::Slider::new(&mut self.gen_opts.length, 8..=64).text(i18n::t(lang, "gen-length")),
         );
         // upper/lower/digits 固定启用（生成器要求至少一类字符）。
         let mut fixed_upper = true;
@@ -5618,8 +5988,7 @@ impl GitPmApp {
         match password::generate(&self.gen_opts) {
             Ok(pw) => self.gen_result = pw,
             Err(e) => {
-                self.gen_error =
-                    Some(tf(self.lang, "err-generate", &[("err", &e.to_string())]))
+                self.gen_error = Some(tf(self.lang, "err-generate", &[("err", &e.to_string())]))
             }
         }
     }
@@ -5762,10 +6131,7 @@ fn parse_editor_command(cmd: &str, file: &str) -> Option<(String, Vec<String>)> 
     }
     let (program, args) = tokens.split_first()?;
     let file_used = args.iter().any(|a| a.contains("{file}"));
-    let args: Vec<String> = args
-        .iter()
-        .map(|a| a.replace("{file}", file))
-        .collect();
+    let args: Vec<String> = args.iter().map(|a| a.replace("{file}", file)).collect();
     let mut args = args;
     if !file_used {
         args.push(file.to_string());
@@ -5812,22 +6178,76 @@ fn explorer_reveal_command(path: &Path) -> (String, Vec<String>) {
 /// 名的约定文本文件；二进制格式（exe/dll/图片/压缩包等）明确排除。
 fn is_text_file(name: &str) -> bool {
     const TEXT_EXTS: &[&str] = &[
-        "txt", "md", "markdown", "rst", "rs", "py", "toml", "json", "yml", "yaml",
-        "xml", "html", "htm", "css", "scss", "js", "mjs", "cjs", "ts", "tsx",
-        "jsx", "bat", "cmd", "ps1", "sh", "bash", "ini", "cfg", "conf", "java",
-        "go", "c", "h", "cpp", "hpp", "cc", "cs", "sql", "log", "csv", "tsv",
-        "properties", "gradle", "lock", "mod", "sum", "sln", "csproj", "gradlew",
+        "txt",
+        "md",
+        "markdown",
+        "rst",
+        "rs",
+        "py",
+        "toml",
+        "json",
+        "yml",
+        "yaml",
+        "xml",
+        "html",
+        "htm",
+        "css",
+        "scss",
+        "js",
+        "mjs",
+        "cjs",
+        "ts",
+        "tsx",
+        "jsx",
+        "bat",
+        "cmd",
+        "ps1",
+        "sh",
+        "bash",
+        "ini",
+        "cfg",
+        "conf",
+        "java",
+        "go",
+        "c",
+        "h",
+        "cpp",
+        "hpp",
+        "cc",
+        "cs",
+        "sql",
+        "log",
+        "csv",
+        "tsv",
+        "properties",
+        "gradle",
+        "lock",
+        "mod",
+        "sum",
+        "sln",
+        "csproj",
+        "gradlew",
         "svg",
     ];
     const TEXT_NAMES: &[&str] = &[
-        ".gitignore", ".gitattributes", ".gitmodules", ".editorconfig",
-        "makefile", "dockerfile", "license", "readme", "changelog",
+        ".gitignore",
+        ".gitattributes",
+        ".gitmodules",
+        ".editorconfig",
+        "makefile",
+        "dockerfile",
+        "license",
+        "readme",
+        "changelog",
     ];
     let lower = name.to_lowercase();
     if TEXT_NAMES.contains(&lower.as_str()) {
         return true;
     }
-    match std::path::Path::new(&lower).extension().and_then(|e| e.to_str()) {
+    match std::path::Path::new(&lower)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
         Some(ext) => TEXT_EXTS.contains(&ext),
         None => true, // 无扩展名：默认按文本处理（二进制文件几乎都带扩展名）
     }
@@ -5841,10 +6261,7 @@ fn collect_group_names(rows: &[ProjectRow]) -> Vec<String> {
         if group.is_empty() {
             continue;
         }
-        if !names
-            .iter()
-            .any(|n| n.eq_ignore_ascii_case(group))
-        {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(group)) {
             names.push(group.clone());
         }
     }
@@ -5987,14 +6404,18 @@ mod tests {
         // 无变更=绿✓、修改=红!、冲突=黄!、删除=红×、新增=蓝+、
         // 重命名=蓝R、未版本控制=灰蓝?、忽略=灰−。
         let cases = [
-            (None, (40, 140, 60), (35, 134, 54)),         // clean 绿
+            (None, (40, 140, 60), (35, 134, 54)), // clean 绿
             (Some(FileStatus::Modified), (200, 40, 40), (255, 107, 107)), // 红
-            (Some(FileStatus::Conflict), (176, 128, 0), (234, 179, 8)),   // 黄
-            (Some(FileStatus::Deleted), (191, 92, 0), (255, 169, 77)),    // 橙红 ×
-            (Some(FileStatus::Added), (28, 100, 210), (116, 169, 255)),   // 蓝
+            (Some(FileStatus::Conflict), (176, 128, 0), (234, 179, 8)), // 黄
+            (Some(FileStatus::Deleted), (191, 92, 0), (255, 169, 77)), // 橙红 ×
+            (Some(FileStatus::Added), (28, 100, 210), (116, 169, 255)), // 蓝
             (Some(FileStatus::Renamed), (28, 100, 210), (116, 169, 255)), // 蓝
-            (Some(FileStatus::Untracked), (100, 116, 139), (138, 152, 173)), // 灰蓝 ?
-            (Some(FileStatus::Ignored), (128, 128, 128), (170, 170, 170)),   // 灰 −
+            (
+                Some(FileStatus::Untracked),
+                (100, 116, 139),
+                (138, 152, 173),
+            ), // 灰蓝 ?
+            (Some(FileStatus::Ignored), (128, 128, 128), (170, 170, 170)), // 灰 −
         ];
         for (status, light, dark) in cases {
             assert_eq!(
@@ -6069,14 +6490,15 @@ mod tests {
     #[test]
     fn is_text_file_by_extension() {
         for name in [
-            "a.txt", "b.md", "c.rs", "d.py", "e.toml", "f.json", "g.yml", "h.xml",
-            "i.html", "j.css", "k.js", "l.ts", "m.bat", "n.ps1", "o.sh", "p.ini",
-            "q.cfg", "r.conf", "s.java", "t.go", "u.c", "v.cpp", "w.h", "x.sql",
-            "y.yaml", "z.log", "csv.csv",
+            "a.txt", "b.md", "c.rs", "d.py", "e.toml", "f.json", "g.yml", "h.xml", "i.html",
+            "j.css", "k.js", "l.ts", "m.bat", "n.ps1", "o.sh", "p.ini", "q.cfg", "r.conf",
+            "s.java", "t.go", "u.c", "v.cpp", "w.h", "x.sql", "y.yaml", "z.log", "csv.csv",
         ] {
             assert!(is_text_file(name), "{name} should be text");
         }
-        for name in ["a.exe", "b.dll", "c.png", "d.zip", "e.bin", "f.msi", "g.pdb"] {
+        for name in [
+            "a.exe", "b.dll", "c.png", "d.zip", "e.bin", "f.msi", "g.pdb",
+        ] {
             assert!(!is_text_file(name), "{name} should not be text");
         }
         // 无扩展名的常见文本文件（.gitignore、Makefile 等）按文本处理。
@@ -6097,7 +6519,12 @@ mod tests {
 
     #[test]
     fn collect_group_names_sorted_unique_ignores_empty() {
-        let rows = vec![row(1, "work"), row(2, ""), row(3, "Archive"), row(4, "work")];
+        let rows = vec![
+            row(1, "work"),
+            row(2, ""),
+            row(3, "Archive"),
+            row(4, "work"),
+        ];
         assert_eq!(collect_group_names(&rows), vec!["Archive", "work"]);
         // 全部未分组 → 无分组名。
         assert!(collect_group_names(&[row(1, "")]).is_empty());
@@ -6158,7 +6585,10 @@ mod tests {
         assert!(text.contains("old.txt"), "{text}");
         assert!(text.contains("冲突"), "{text}");
         assert!(text.contains("未跟踪"), "{text}");
-        assert!(!text.contains("工作区"), "entries present, clean text must not appear: {text}");
+        assert!(
+            !text.contains("工作区"),
+            "entries present, clean text must not appear: {text}"
+        );
         // 未识别代码原样保留整行。
         let text2 = format_svn_status(Lang::Zh, "Q       weird.txt\n");
         assert!(text2.contains("Q"), "{text2}");
@@ -6190,8 +6620,14 @@ mod tests {
     fn percent_encode_userinfo_escapes_specials() {
         assert_eq!(percent_encode_userinfo(""), "");
         assert_eq!(percent_encode_userinfo("safe-_X9~"), "safe-_X9~");
-        assert_eq!(percent_encode_userinfo("user@example.com"), "user%40example.com");
-        assert_eq!(percent_encode_userinfo("p%ss:wo/rd?1"), "p%25ss%3Awo%2Frd%3F1");
+        assert_eq!(
+            percent_encode_userinfo("user@example.com"),
+            "user%40example.com"
+        );
+        assert_eq!(
+            percent_encode_userinfo("p%ss:wo/rd?1"),
+            "p%25ss%3Awo%2Frd%3F1"
+        );
     }
 
     #[test]
@@ -6230,7 +6666,10 @@ mod tests {
         assert_eq!(out, "To https://host/repo.git\nbad password ******, retry");
 
         // An empty needle must never be replaced (that would insert everywhere).
-        let empty = redact_text("unchanged".to_string(), &[("".to_string(), "x".to_string())]);
+        let empty = redact_text(
+            "unchanged".to_string(),
+            &[("".to_string(), "x".to_string())],
+        );
         assert_eq!(empty, "unchanged");
     }
 
@@ -6244,7 +6683,10 @@ mod tests {
         };
         let pairs = auth.redact_pairs();
         assert_eq!(pairs.len(), 3);
-        let out = redact_text("fatal: unable to access 'https://u:p%40ss@host/repo.git'".into(), &pairs);
+        let out = redact_text(
+            "fatal: unable to access 'https://u:p%40ss@host/repo.git'".into(),
+            &pairs,
+        );
         assert_eq!(out, "fatal: unable to access 'https://host/repo.git'");
     }
 
@@ -6328,8 +6770,7 @@ mod tests {
     #[test]
     fn tree_keeps_sibling_directories_separate_and_sorted() {
         // 无前缀关系的兄弟父目录各自成节点；子目录按名排序。
-        let tree =
-            build_project_tree(&paths(&["E:\\ws\\beta\\r2", "E:\\ws\\alpha\\r1"]), true);
+        let tree = build_project_tree(&paths(&["E:\\ws\\beta\\r2", "E:\\ws\\alpha\\r1"]), true);
         let ws = node_at(&tree, &["E:", "ws"]);
         let labels: Vec<&str> = ws.dirs.iter().map(|d| d.label.as_str()).collect();
         assert_eq!(labels, vec!["alpha", "beta"]);
@@ -6392,13 +6833,18 @@ mod tests {
     #[test]
     fn tree_is_case_sensitive_outside_windows_mode() {
         // POSIX 模式（case_insensitive=false）：大小写不同的目录分开。
-        let tree =
-            build_project_tree(&paths(&["/home/u/Code/r1", "/home/u/code/r2"]), false);
+        let tree = build_project_tree(&paths(&["/home/u/Code/r1", "/home/u/code/r2"]), false);
         let u = node_at(&tree, &["/", "home", "u"]);
         let labels: Vec<&str> = u.dirs.iter().map(|d| d.label.as_str()).collect();
         assert_eq!(labels, vec!["Code", "code"]);
-        assert_eq!(node_at(&tree, &["/", "home", "u", "Code"]).projects, vec![0]);
-        assert_eq!(node_at(&tree, &["/", "home", "u", "code"]).projects, vec![1]);
+        assert_eq!(
+            node_at(&tree, &["/", "home", "u", "Code"]).projects,
+            vec![0]
+        );
+        assert_eq!(
+            node_at(&tree, &["/", "home", "u", "code"]).projects,
+            vec![1]
+        );
     }
 
     #[test]
@@ -6476,10 +6922,7 @@ mod tests {
     #[test]
     fn tree_search_matches_project_names_and_keeps_ancestors() {
         // 项目名命中时只保留该项目，同时保留完整祖先链以便展示层级。
-        let tree = build_project_tree(
-            &paths(&["E:\\ws\\alpha\\r1", "E:\\ws\\beta\\r2"]),
-            true,
-        );
+        let tree = build_project_tree(&paths(&["E:\\ws\\alpha\\r1", "E:\\ws\\beta\\r2"]), true);
         let names = paths(&["r1", "r2"]);
         let filtered = filter_project_tree(&tree, &names, "r2");
         assert_eq!(filtered.len(), 1);
@@ -6498,10 +6941,7 @@ mod tests {
 
     #[test]
     fn tree_search_with_blank_query_keeps_every_project() {
-        let tree = build_project_tree(
-            &paths(&["E:\\ws\\alpha\\r1", "E:\\ws\\beta\\r2"]),
-            true,
-        );
+        let tree = build_project_tree(&paths(&["E:\\ws\\alpha\\r1", "E:\\ws\\beta\\r2"]), true);
         let names = paths(&["r1", "r2"]);
         let filtered = filter_project_tree(&tree, &names, "   ");
         let mut seen: Vec<usize> = Vec::new();
@@ -6755,7 +7195,10 @@ mod tests {
             Some(FileStatus::Modified)
         );
         // 目录取后代最高优先级：删除 > 修改。
-        assert_eq!(status_for_entry(&map, "src", true), Some(FileStatus::Deleted));
+        assert_eq!(
+            status_for_entry(&map, "src", true),
+            Some(FileStatus::Deleted)
+        );
         // 前缀匹配不误伤同级名字（src2 ≠ src/…）。
         assert_eq!(status_for_entry(&map, "src2", true), None);
         // 无变更的目录 → None；文件无精确匹配 → None。
@@ -6774,9 +7217,7 @@ mod tests {
         // 对照 TortoiseGit：目录图标只反映已版本控制内容的变更，
         // 子项的 未跟踪/忽略 不向父目录传播（electron/ 目录内有
         // ?? electron/i18n/ 时目录仍显示无变更绿勾）。
-        let map = parse_status_map(
-            "## main\n?? src/components/new.ts\n!! build/\n M a.txt\n",
-        );
+        let map = parse_status_map("## main\n?? src/components/new.ts\n!! build/\n M a.txt\n");
         // 子项是未跟踪 → 祖先目录不显示未跟踪。
         assert_eq!(status_for_entry(&map, "src", true), None);
         assert_eq!(status_for_entry(&map, "src/components", true), None);
@@ -6792,7 +7233,10 @@ mod tests {
         );
         // 已跟踪内容的真实变更照常传播：删除 > 修改。
         let map = parse_status_map(" M src/keep.rs\nD  src/lib/dead.rs\n");
-        assert_eq!(status_for_entry(&map, "src", true), Some(FileStatus::Deleted));
+        assert_eq!(
+            status_for_entry(&map, "src", true),
+            Some(FileStatus::Deleted)
+        );
     }
 
     #[test]
@@ -6821,7 +7265,10 @@ mod tests {
         );
         // 其他状态不向下折叠传播：目录内的无关条目不受影响。
         let map = parse_status_map(" M src/keep.rs\n");
-        assert_eq!(status_for_entry(&map, "src/keep.rs", false), Some(FileStatus::Modified));
+        assert_eq!(
+            status_for_entry(&map, "src/keep.rs", false),
+            Some(FileStatus::Modified)
+        );
         assert_eq!(status_for_entry(&map, "src/other.rs", false), None);
     }
 
@@ -6830,7 +7277,8 @@ mod tests {
         // svn status 同样折叠未版本控制/忽略目录且不列子项（本地 svnadmin
         // 探针实测）：`?       unver`、`I       tracked\ignored-dir`，
         // 且 Windows 下路径用反斜杠。子项应继承状态而不是显示无变更绿勾。
-        let map = parse_svn_status_map("M       a.c\n?       unver\nI       tracked\\ignored-dir\n");
+        let map =
+            parse_svn_status_map("M       a.c\n?       unver\nI       tracked\\ignored-dir\n");
         assert_eq!(map.get("unver"), Some(&FileStatus::Untracked));
         assert_eq!(map.get("tracked/ignored-dir"), Some(&FileStatus::Ignored));
         assert_eq!(
@@ -6883,7 +7331,10 @@ mod tests {
         assert!(deps.contains(&"rusqlite"), "rusqlite missing: {deps:?}");
         // target 段（cfg(windows).dependencies）的名字也被收集。
         #[cfg(windows)]
-        assert!(deps.contains(&"windows-sys"), "windows-sys missing: {deps:?}");
+        assert!(
+            deps.contains(&"windows-sys"),
+            "windows-sys missing: {deps:?}"
+        );
     }
 
     #[test]
@@ -6959,7 +7410,11 @@ mod tests {
         assert!(init.ok(), "git init failed: {}", init.stderr);
         let set = git::run(
             &repo,
-            &["config", "branch.main.remote", "https://u:s3cret@host/repo.git"],
+            &[
+                "config",
+                "branch.main.remote",
+                "https://u:s3cret@host/repo.git",
+            ],
         )
         .expect("git config set");
         assert!(set.ok(), "git config failed: {}", set.stderr);
@@ -6970,15 +7425,19 @@ mod tests {
             password: "s3cret".to_string(),
             encoded_password: "s3cret".to_string(),
         };
-        let push_out = git::GitOutput { code: 0, stdout: String::new(), stderr: String::new() };
+        let push_out = git::GitOutput {
+            code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
         let out = restore_upstream_remote(Ok(push_out), &repo, "origin", "main", Lang::Zh, &auth)
             .expect("restore returns the push output");
         assert!(out.ok(), "回写成功不得改判推送结果");
         assert!(!out.stdout.contains("s3cret"), "输出不得含凭据");
         assert!(!out.stderr.contains("s3cret"), "输出不得含凭据");
 
-        let check = git::run(&repo, &["config", "--get", "branch.main.remote"])
-            .expect("git config get");
+        let check =
+            git::run(&repo, &["config", "--get", "branch.main.remote"]).expect("git config get");
         assert!(check.ok(), "git config --get failed: {}", check.stderr);
         assert_eq!(check.stdout.trim(), "origin", "必须覆盖为真实 remote 名");
     }
@@ -7005,7 +7464,8 @@ mod tests {
         assert!(out.ok(), "回写失败不得把推送改判为失败");
         assert!(out.stdout.contains("pushed"));
         assert!(
-            out.stderr.contains(i18n::t(Lang::Zh, "warn-upstream-restore-failed")),
+            out.stderr
+                .contains(i18n::t(Lang::Zh, "warn-upstream-restore-failed")),
             "缺少警告：{}",
             out.stderr
         );
