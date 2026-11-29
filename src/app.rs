@@ -872,6 +872,7 @@ fn today_string() -> String {
 /// 有天气的日期（当天起 3–5 天）第二行显示「天气 温度区间」。
 /// 纯渲染无状态，每天由本地日期驱动。
 fn show_calendar(
+    ctx: &egui::Context,
     ui: &mut egui::Ui,
     lang: Lang,
     weather: &Option<(String, Vec<calendar::WeatherDay>)>,
@@ -947,23 +948,26 @@ fn show_calendar(
         );
     }
 
-    // 日期格。
-    for (idx, day) in grid.iter().enumerate() {
-        let Some(d) = day else { continue };
+    // 日期格（含跨月补位日期，全月无空白；月外日期斜体弱化）。
+    let italic_family = crate::italic_font_family(ctx);
+    for (idx, (gy, gm, gd)) in grid.iter().enumerate() {
         let c = idx % cols;
         let r = idx / cols;
         let left = rect.left() + c as f32 * cell_w;
         let top = rect.top() + header_h + r as f32 * cell_h;
         let center = egui::pos2(left + cell_w * 0.5, top + cell_h * 0.5);
-        let is_today = *d == td;
+        let in_month = *gy == ty && *gm == tm;
+        let is_today = in_month && *gd == td;
         let is_weekend = c == 0 || c == 6;
-        let hkey = calendar::holiday_label(ty, tm, *d);
+        let hkey = if in_month {
+            calendar::holiday_label(ty, tm, *gd)
+        } else {
+            None
+        };
         // 当日天气（预报只覆盖当天起的 3–5 天，此前的日期无）。
         let wday = weather.as_ref().and_then(|(_, days)| {
-            days.iter().find(|w| {
-                let (wy, wm, wd) = parse_iso_date(&w.date);
-                wy == ty && wm == tm && wd == *d
-            })
+            days.iter()
+                .find(|w| parse_iso_date(&w.date) == (*gy, *gm, *gd))
         });
 
         if is_today {
@@ -974,7 +978,10 @@ fn show_calendar(
             );
         }
 
-        let num_color = if is_today {
+        // 月外日期：斜体 + 弱化（假期配色只属于当月语义）。
+        let num_color = if !in_month {
+            weak.gamma_multiply(0.75)
+        } else if is_today {
             accent
         } else if hkey.is_some() {
             holiday_color
@@ -983,31 +990,41 @@ fn show_calendar(
         } else {
             fg
         };
+        let num_font = if in_month {
+            egui::FontId::proportional(17.0)
+        } else {
+            egui::FontId::new(17.0, italic_family.clone())
+        };
         painter.text(
             egui::pos2(center.x, top + cell_h * 0.24),
             egui::Align2::CENTER_CENTER,
-            d.to_string(),
-            egui::FontId::proportional(17.0),
+            gd.to_string(),
+            num_font,
             num_color,
         );
 
-        // 第二行：天气（有预报时）。
+        // 第二行：天气（有预报时；月外日期同样显示，弱化）。
         if let Some(w) = wday {
             let label = i18n::t(lang, calendar::weather_label_key(w.code));
+            let w_color = if in_month {
+                weather_color
+            } else {
+                weather_color.gamma_multiply(0.6)
+            };
             painter.text(
                 egui::pos2(center.x, top + cell_h * 0.52),
                 egui::Align2::CENTER_CENTER,
                 format_weather_cell(label, w.tmax, w.tmin),
                 egui::FontId::proportional(10.0),
-                weather_color,
+                w_color,
             );
         }
 
-        // 第三行：假期名（红色）> 农历（初一显示月名，弱色）。
+        // 第三行：假期名（红色）> 农历（初一显示月名，弱色）；月外只显农历。
         let sub = if let Some(k) = hkey {
             Some(i18n::t(lang, k).to_string())
         } else {
-            calendar::solar_to_lunar(ty, tm, *d).map(|l| {
+            calendar::solar_to_lunar(*gy, *gm, *gd).map(|l| {
                 if l.day == 1 {
                     calendar::lunar_month_name(l.month, l.leap)
                 } else {
@@ -1016,16 +1033,27 @@ fn show_calendar(
             })
         };
         if let Some(sub) = sub {
-            let sub_color = if hkey.is_some() { holiday_color } else { weak };
+            let sub_color = if hkey.is_some() {
+                holiday_color
+            } else if in_month {
+                weak
+            } else {
+                weak.gamma_multiply(0.75)
+            };
+            let sub_font = if in_month {
+                egui::FontId::proportional(10.0)
+            } else {
+                egui::FontId::new(10.0, italic_family.clone())
+            };
             painter.text(
                 egui::pos2(center.x, top + cell_h * 0.78),
                 egui::Align2::CENTER_CENTER,
                 sub,
-                egui::FontId::proportional(10.0),
+                sub_font,
                 sub_color,
             );
         }
-        if calendar::is_makeup_workday(ty, tm, *d) {
+        if in_month && calendar::is_makeup_workday(ty, tm, *gd) {
             painter.text(
                 egui::pos2(left + cell_w - 9.0, top + 9.0),
                 egui::Align2::CENTER_CENTER,
@@ -2273,7 +2301,7 @@ impl GitPmApp {
                 self.show_error(ui);
                 // 日历（天气信息并入日期格，离线静默）。
                 ui.add_space(12.0);
-                show_calendar(ui, lang, &self.weather);
+                show_calendar(ctx, ui, lang, &self.weather);
             });
         });
     }
@@ -2390,7 +2418,7 @@ impl GitPmApp {
                 self.show_error(ui);
                 // 日历（天气信息并入日期格，离线静默）。
                 ui.add_space(12.0);
-                show_calendar(ui, lang, &self.weather);
+                show_calendar(ctx, ui, lang, &self.weather);
             });
         });
     }

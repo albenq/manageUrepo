@@ -69,9 +69,31 @@ fn load_cjk_fonts(ctx: &egui::Context) {
                 .entry(egui::FontFamily::Monospace)
                 .or_default()
                 .push("cjk".to_owned());
+            // 自定义斜体族（日历跨月日期用；数字/拉丁，无需 CJK）。
+            // 找不到系统斜体字体时不注册，调用方回退到常规族。
+            const ITALIC_CANDIDATES: &[&str] =
+                &["C:\\Windows\\Fonts\\segoeuii.ttf", "C:\\Windows\\Fonts\\ariali.ttf"];
+            if let Some(bytes) = ITALIC_CANDIDATES.iter().find_map(|p| std::fs::read(p).ok()) {
+                fonts
+                    .font_data
+                    .insert("latin-italic".to_owned(), egui::FontData::from_owned(bytes));
+                fonts
+                    .families
+                    .insert(egui::FontFamily::Name("italic".into()), vec!["latin-italic".to_owned()]);
+            }
             ctx.set_fonts(fonts);
             return;
         }
+    }
+}
+
+/// 日历跨月日期使用的斜体字体族；系统无斜体字体时回退常规比例族。
+pub fn italic_font_family(ctx: &egui::Context) -> egui::FontFamily {
+    let fonts = ctx.fonts(|f| f.clone());
+    if fonts.families().contains(&egui::FontFamily::Name("italic".into())) {
+        egui::FontFamily::Name("italic".into())
+    } else {
+        egui::FontFamily::Proportional
     }
 }
 

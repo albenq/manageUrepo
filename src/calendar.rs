@@ -263,15 +263,17 @@ pub fn statutory_holiday(y: i64, m: u32, d: u32) -> Option<&'static str> {
 
 // ------------------------------------------------------- 月网格 / 年度安排
 
-/// 当月日历网格：周日起头，首周前用 `None` 占位，尾部补齐整周。
-pub fn month_grid(y: i64, m: u32) -> Vec<Option<u32>> {
-    let first = weekday_sunday_first(days_from_civil(y, m, 1));
-    let mut grid: Vec<Option<u32>> = vec![None; first as usize];
-    grid.extend((1..=solar_days_in_month(y, m)).map(Some));
-    while !grid.len().is_multiple_of(7) {
-        grid.push(None);
-    }
-    grid
+/// 当月日历网格（完整周、无空白）：周日起头，前后用相邻月份的真实
+/// 日期补位，尾部补齐整周。返回 `(年, 月, 日)`；调用方据此区分
+/// 月内/月外（月外日期以斜体弱化显示）。
+pub fn month_grid(y: i64, m: u32) -> Vec<(i64, u32, u32)> {
+    let first_days = days_from_civil(y, m, 1);
+    let first = weekday_sunday_first(first_days);
+    let start = first_days - i64::from(first);
+    let total = (first as usize + solar_days_in_month(y, m) as usize).div_ceil(7) * 7;
+    (0..total)
+        .map(|i| civil_from_days(start + i as i64))
+        .collect()
 }
 
 /// 国务院办公厅年度放假安排：官方通知的完整休息日区间（含调休连休的
@@ -902,19 +904,28 @@ mod tests {
 
     #[test]
     fn month_grid_layout() {
-        // 2026-11-01 是周日：无前置占位，30 天补齐到 35 格。
+        // 2026-11-01 是周日：无前置补位，30 天补齐到 35 格；
+        // 尾部以 12 月日期补满整周（无空白）。
         let grid = month_grid(2026, 11);
-        assert_eq!(grid.first().copied().flatten(), Some(1));
+        assert_eq!(grid[0], (2026, 11, 1));
         assert_eq!(grid.len(), 35);
-        assert_eq!(grid[29], Some(30));
-        assert_eq!(grid[30], None);
-        // 2026-02-01 是周日（28 天 → 恰好 4 周）。
+        assert_eq!(grid[29], (2026, 11, 30));
+        assert_eq!(grid[30], (2026, 12, 1));
+        assert_eq!(grid[34], (2026, 12, 5));
+        // 2026-02-01 是周日（28 天 → 恰好 4 周，无补位）。
         assert_eq!(month_grid(2026, 2).len(), 28);
-        // 2026-08-01 是周六：首行前 6 个占位。
+        // 2026-08-01 是周六：首行以 7 月末尾补 6 格；2026-08-31 是周一，
+        // 尾部以 9 月补 6 格。
         let aug = month_grid(2026, 8);
-        assert!(aug.iter().take(6).all(Option::is_none));
-        assert_eq!(aug[6], Some(1));
+        assert_eq!(aug[0], (2026, 7, 26));
+        assert_eq!(aug[6], (2026, 8, 1));
         assert_eq!(aug.len(), 42);
+        assert_eq!(aug[36], (2026, 8, 31));
+        assert_eq!(aug[37], (2026, 9, 1));
+        // 跨年：2027-01-01 是周五，首行以 2026-12-27（周日）起头。
+        let jan = month_grid(2027, 1);
+        assert_eq!(jan[0], (2026, 12, 27));
+        assert_eq!(jan[5], (2027, 1, 1));
     }
 
     #[test]
