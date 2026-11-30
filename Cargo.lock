@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "git-pm"
-version = "0.91.0"
+version = "0.92.0"
 dependencies = [
  "aes-gcm",
  "argon2",

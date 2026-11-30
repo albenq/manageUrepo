@@ -335,6 +335,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("cal-wd-6", "六", "Sa"),
     ("cal-lunar", "农历{name} · {ganzhi}年", "Lunar {name} · {ganzhi}"),
     ("cal-makeup", "班", "W"),
+    ("weather-cached", "缓存", "cached"),
     ("main-build", "构建", "Build"),
     ("holiday-newyear", "元旦", "New Year"),
     ("holiday-cny", "春节", "CNY"),

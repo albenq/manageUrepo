@@ -403,10 +403,11 @@ pub fn parse_weather_cache(json: &str) -> Option<WeatherCache> {
     Some(WeatherCache { date, city, days })
 }
 
-/// 联网获取定位与未来数日天气：ipwho.is 定位 → open-meteo（5 天）
-/// 优先，不可达时回退 wttr.in（3 天）。任何一步失败（离线/超时/被墙）
-/// 返回 None，调用方静默降级。
-/// `today`：本地日期 "YYYY-MM-DD"，作为缓存键写入。
+/// 联网获取定位与未来 5 天天气，全部走中国天气网（weather.com.cn，
+/// 气象局官方）：wgeo IP 定位得城市代码 → d1.weather_index 取 `var fc`
+/// 预报数组。不可达时回退 wttr.in（3 天）。任何一步失败（离线/超时）
+/// 返回 None，调用方静默降级为缓存。
+/// `today`：本地日期 "YYYY-MM-DD"，作缓存键与预报年份锚点。
 pub fn fetch_weather_online(today: &str) -> Option<WeatherCache> {
     // ureq 的 native-tls 特性只是适配器，必须显式挂载（Windows 走
     // 系统 Schannel，Win7 原生可用；不用 rustls 以规避 win7 构建问题）。
@@ -416,38 +417,158 @@ pub fn fetch_weather_online(today: &str) -> Option<WeatherCache> {
         .timeout(std::time::Duration::from_secs(15))
         .tls_connector(tls)
         .build();
-    let geo = agent
-        .get("https://ipwho.is/")
-        .call()
-        .ok()?
-        .into_string()
-        .ok()?;
-    let (lat, lon, city) = parse_ipwho(&geo)?;
-    let days = fetch_open_meteo(&agent, lat, lon)
-        .filter(|d| !d.is_empty())
-        .or_else(|| fetch_wttr(&agent, lat, lon))?;
+    if let Some((_code, city, days)) = fetch_weather_cn(&agent, today) {
+        return Some(WeatherCache {
+            date: today.to_string(),
+            city,
+            days,
+        });
+    }
+    // 回退源：wttr.in 按 IP 自动定位（3 天）；无城市名，标题就不带。
+    let days = fetch_wttr(&agent)?;
     Some(WeatherCache {
         date: today.to_string(),
-        city,
+        city: String::new(),
         days,
     })
 }
 
-/// open-meteo daily 预报（5 天）。
-fn fetch_open_meteo(agent: &ureq::Agent, lat: f64, lon: f64) -> Option<Vec<WeatherDay>> {
-    let url = format!(
-        "https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}\
-         &daily=weather_code,temperature_2m_max,temperature_2m_min\
-         &timezone=auto&forecast_days=5"
-    );
-    let body = agent.get(&url).call().ok()?.into_string().ok()?;
-    parse_open_meteo(&body)
+/// 中国天气网：wgeo 定位 → d1 五日预报。城市名取自 wgeo 的 `addr`
+/// （UTF-8）；d1 正文含 GBK 字节，按 lossy 读取（所需字段均为 ASCII）。
+fn fetch_weather_cn(agent: &ureq::Agent, today: &str) -> Option<(String, String, Vec<WeatherDay>)> {
+    let geo = http_get_utf8(
+        agent,
+        "https://wgeo.weather.com.cn/ip/",
+        &[("Referer", "http://www.weather.com.cn/")],
+    )?;
+    let (code, city) = parse_wgeo(&geo)?;
+    let url = format!("http://d1.weather.com.cn/weather_index/{code}.html");
+    let body = http_get_utf8(
+        agent,
+        &url,
+        &[
+            ("Referer", "http://www.weather.com.cn/"),
+            ("User-Agent", "Mozilla/5.0"),
+        ],
+    )?;
+    let days = parse_weather_cn(&body, today)?;
+    Some((code, city, days))
 }
 
-/// wttr.in 预报（3 天，open-meteo 的回退源）。
-fn fetch_wttr(agent: &ureq::Agent, lat: f64, lon: f64) -> Option<Vec<WeatherDay>> {
-    let url = format!("https://wttr.in/{lat},{lon}?format=j1");
-    let body = agent.get(&url).call().ok()?.into_string().ok()?;
+/// GET 请求 → 响应体（UTF-8 lossy：GBK 字节替换为占位符，不影响
+/// ASCII 字段的解析）。
+fn http_get_utf8(agent: &ureq::Agent, url: &str, headers: &[(&str, &str)]) -> Option<String> {
+    let mut req = agent.get(url);
+    for (k, v) in headers {
+        req = req.set(k, v);
+    }
+    let resp = req.call().ok()?;
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    resp.into_reader().read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 解析 wgeo.weather.com.cn/ip/ 响应 →（城市代码，城市名）。
+/// 格式：`var ip="...";var id="101020100";var addr="上海,上海,上海";`
+pub fn parse_wgeo(body: &str) -> Option<(String, String)> {
+    let code = extract_quoted(body, "var id=\"")?;
+    if code.is_empty() {
+        return None;
+    }
+    let addr = extract_quoted(body, "var addr=\"").unwrap_or_default();
+    let city = addr.split(',').next().unwrap_or_default().trim();
+    if city.is_empty() {
+        let code2 = code.clone();
+        return Some((code, code2));
+    }
+    Some((code, city.to_string()))
+}
+
+/// 在文本中提取 `marker` 之后的引号字符串（ASCII 场景，轻量实现）。
+fn extract_quoted(text: &str, marker: &str) -> Option<String> {
+    let start = text.find(marker)? + marker.len();
+    let rest = &text[start..];
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// 中国天气网 d1 `weather_index/{code}.html` 响应 → 5 天预报。
+/// 取 `var fc = {"f":[...]}` 数组，每日字段：`fa` 白天天气码、
+/// `fc/fd` 最高/最低温、`fi` 日期 "MM/DD"（年份由 `today` 锚定，
+/// 跨年时（12 月预报 1 月）顺延一年）。
+pub fn parse_weather_cn(body: &str, today: &str) -> Option<Vec<WeatherDay>> {
+    let (ty, tm, _td) = parse_iso_ymd(today)?;
+    let fc_pos = body.find("var fc =")?;
+    let arr = body[fc_pos..].find("\"f\":")? + fc_pos + 4;
+    let arr = body[arr..].trim_start();
+    let arr = arr.strip_prefix('[')?;
+    let mut out = Vec::new();
+    for obj in json_array_objects(arr) {
+        // 单行异常跳过，不影响其余天数（容错站点格式变化）。
+        let (Ok(cn_code), Ok(tmax), Ok(tmin), Some((Ok(m), Ok(d)))) = (
+            json_get_string(obj, "fa")
+                .or_else(|| json_get_string(obj, "fb"))
+                .unwrap_or_default()
+                .trim()
+                .parse::<i64>(),
+            json_get_string(obj, "fc").unwrap_or_default().trim().parse::<i64>(),
+            json_get_string(obj, "fd").unwrap_or_default().trim().parse::<i64>(),
+            json_get_string(obj, "fi")
+                .unwrap_or_default()
+                .split_once('/')
+                .map(|(m, d)| (m.trim().parse::<u32>(), d.trim().parse::<u32>())),
+        ) else {
+            continue;
+        };
+        // fi 为 "MM/DD"：年份由 today 锚定，跨年（12 月预报 1 月）顺延。
+        let y = if m < tm { ty + 1 } else { ty };
+        out.push(WeatherDay {
+            date: format!("{y:04}-{m:02}-{d:02}"),
+            code: cn_code_to_wmo(cn_code),
+            tmin,
+            tmax,
+        });
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+/// "YYYY-MM-DD" → (年, 月, 日)；格式不符返回 None。
+fn parse_iso_ymd(s: &str) -> Option<(i64, u32, u32)> {
+    let b = s.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    Some((
+        s[0..4].parse().ok()?,
+        s[5..7].parse().ok()?,
+        s[8..10].parse().ok()?,
+    ))
+}
+
+/// 中国天气网天气码 → 粗分类 WMO 代码，与其它源共用一套 i18n 文案。
+/// 对照官方码表：0 晴 1 多云 2 阴 3 阵雨 4/5 雷阵雨 6 雨夹雪
+/// 7–12 雨 13–17 雪 18 雾 19 冻雨 20/29–31 沙尘 21–25 雨 26–28 雪 53 霾。
+pub fn cn_code_to_wmo(code: i64) -> i64 {
+    match code {
+        0 => 0,
+        1 => 2,
+        2 => 3,
+        4 | 5 => 95,
+        6 | 13..=17 | 26..=28 => 71,
+        3 | 7..=12 | 19 | 21..=25 => 61,
+        18 | 20 | 29..=31 | 53 => 45,
+        _ => 2,
+    }
+}
+
+/// wttr.in 预报（3 天，中国天气网不可达时的回退源；按 IP 自动定位）。
+fn fetch_wttr(agent: &ureq::Agent) -> Option<Vec<WeatherDay>> {
+    let body = http_get_utf8(agent, "https://wttr.in/?format=j1", &[])?;
     parse_wttr(&body)
 }
 
@@ -554,102 +675,6 @@ pub fn json_get_string(json: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// 读取 JSON 数值数组字段。
-pub fn json_number_array(json: &str, key: &str) -> Option<Vec<f64>> {
-    let pos = json_value_start(json, key)?;
-    let rest = &json[pos..];
-    let rest = rest.strip_prefix('[')?;
-    let mut out = Vec::new();
-    for part in rest.split_until_array_end() {
-        let t = part.trim();
-        if t.is_empty() {
-            continue;
-        }
-        out.push(t.parse().ok()?);
-    }
-    Some(out)
-}
-
-/// 读取 JSON 字符串数组字段。
-pub fn json_string_array(json: &str, key: &str) -> Option<Vec<String>> {
-    let pos = json_value_start(json, key)?;
-    let rest = &json[pos..];
-    let rest = rest.strip_prefix('[')?;
-    let mut out = Vec::new();
-    for part in rest.split_until_array_end() {
-        let t = part.trim();
-        if t.is_empty() {
-            continue;
-        }
-        // 数组元素是带引号的字符串，去掉首尾引号。
-        let s = t.strip_prefix('"')?.strip_suffix('"')?;
-        out.push(s.replace("\\\"", "\"").replace("\\\\", "\\"));
-    }
-    Some(out)
-}
-
-/// 把 "[a,b,...]" 内容按顶层逗号切分（忽略引号内的逗号）。
-trait SplitArrayEnd {
-    fn split_until_array_end(&self) -> Vec<&str>;
-}
-impl SplitArrayEnd for str {
-    fn split_until_array_end(&self) -> Vec<&str> {
-        let mut parts = Vec::new();
-        let mut in_string = false;
-        let mut start = 0;
-        let bytes = self.as_bytes();
-        for (i, &b) in bytes.iter().enumerate() {
-            match b {
-                b'"' => in_string = !in_string,
-                b',' if !in_string => {
-                    parts.push(&self[start..i]);
-                    start = i + 1;
-                }
-                b']' if !in_string => {
-                    parts.push(&self[start..i]);
-                    return parts;
-                }
-                _ => {}
-            }
-        }
-        parts.push(&self[start..]);
-        parts
-    }
-}
-
-/// 解析 ipwho.is 响应 →（纬度，经度，城市）。
-pub fn parse_ipwho(json: &str) -> Option<(f64, f64, String)> {
-    if json_get_number(json, "success")? < 0.5 {
-        return None;
-    }
-    let lat = json_get_number(json, "latitude")?;
-    let lon = json_get_number(json, "longitude")?;
-    let city = json_get_string(json, "city")?;
-    Some((lat, lon, city))
-}
-
-/// 解析 open-meteo daily 响应 → 未来若干天（含今天）。
-pub fn parse_open_meteo(json: &str) -> Option<Vec<WeatherDay>> {
-    let times = json_string_array(json, "time")?;
-    let codes = json_number_array(json, "weather_code")?;
-    let tmax = json_number_array(json, "temperature_2m_max")?;
-    let tmin = json_number_array(json, "temperature_2m_min")?;
-    let n = times.len().min(codes.len()).min(tmax.len()).min(tmin.len());
-    if n == 0 {
-        return None;
-    }
-    Some(
-        (0..n)
-            .map(|i| WeatherDay {
-                date: times[i].clone(),
-                code: codes[i] as i64,
-                tmax: tmax[i].round() as i64,
-                tmin: tmin[i].round() as i64,
-            })
-            .collect(),
-    )
 }
 
 /// 在数组文本（指向 `[` 之后）中按括号深度提取顶层 `{...}` 对象内容。/// 与轻量浅层解析器配套：足够处理 wttr.in j1 的两层嵌套（astronomy/hourly）。
@@ -999,15 +1024,95 @@ mod tests {
         assert_eq!(wwo_to_wmo(302), 61);
     }
 
+    #[test]
+    fn parse_wgeo_response() {
+        // 取自真实 wgeo.weather.com.cn/ip/ 响应（UTF-8）。
+        let body = "var ip=\"39.144.46.238\";var id=\"101020100\";var addr=\"上海,上海,上海\";";
+        let (code, city) = parse_wgeo(body).expect("parse wgeo");
+        assert_eq!(code, "101020100");
+        assert_eq!(city, "上海");
+        // 缺 addr → 用代码当城市名。
+        let (code, city) = parse_wgeo("var id=\"101210101\";").expect("parse wgeo");
+        assert_eq!(code, "101210101");
+        assert_eq!(city, "101210101");
+        // 缺 id → None。
+        assert_eq!(parse_wgeo("var ip=\"1.2.3.4\";"), None);
+    }
+
+    #[test]
+    fn parse_weather_cn_fc() {
+        // 取自真实 d1.weather_index 响应的 `var fc` 段（GBK 字节用
+        // 占位符代替，所需字段 fa/fc/fd/fi 均为 ASCII）。
+        let body = concat!(
+            "var cityDZ={\"weatherinfo\":{\"city\":\"x\",\"fctime\":\"202611300800\"}};",
+            "var fc ={\"f\":[",
+            "{\"fa\":\"00\",\"fb\":\"00\",\"fc\":\"24\",\"fd\":\"10\",\"fi\":\"11/30\",\"fj\":\"今天\"},",
+            "{\"fa\":\"00\",\"fb\":\"01\",\"fc\":\"23\",\"fd\":\"12\",\"fi\":\"12/1\",\"fj\":\"星期二\"},",
+            "{\"fa\":\"01\",\"fb\":\"01\",\"fc\":\"23\",\"fd\":\"14\",\"fi\":\"12/2\",\"fj\":\"星期三\"},",
+            "{\"fa\":\"04\",\"fb\":\"01\",\"fc\":\"21\",\"fd\":\"14\",\"fi\":\"12/3\",\"fj\":\"星期四\"},",
+            "{\"fa\":\"14\",\"fb\":\"13\",\"fc\":\"23\",\"fd\":\"16\",\"fi\":\"12/4\",\"fj\":\"星期五\"}",
+            "]};"
+        );
+        let days = parse_weather_cn(body, "2026-11-30").expect("parse weather cn");
+        assert_eq!(days.len(), 5);
+        assert_eq!(days[0].date, "2026-11-30");
+        assert_eq!(days[0].code, 0); // fa 00 晴
+        assert_eq!(days[0].tmax, 24);
+        assert_eq!(days[0].tmin, 10);
+        // fi 无补零："12/1" → 12-01。
+        assert_eq!(days[1].date, "2026-12-01");
+        assert_eq!(days[1].code, 0); // fa 00 晴
+        // fa 04 雷阵雨 → WMO 95。
+        assert_eq!(days[3].code, 95);
+        // fa 14 小雪 → 雪。
+        assert_eq!(days[4].code, 71);
+        assert_eq!(weather_label_key(days[4].code), "weather-snow");
+        // 空数组 → None。
+        assert_eq!(parse_weather_cn("var fc ={\"f\":[]};", "2026-11-30"), None);
+    }
+
+    #[test]
+    fn parse_weather_cn_year_wrap() {
+        // 12 月末预报 1 月：年份顺延。
+        let body = concat!(
+            "var fc ={\"f\":[",
+            "{\"fa\":\"00\",\"fb\":\"00\",\"fc\":\"8\",\"fd\":\"-2\",\"fi\":\"1/2\",\"fj\":\"今天\"}",
+            "]};"
+        );
+        let days = parse_weather_cn(body, "2026-12-30").expect("parse weather cn");
+        assert_eq!(days[0].date, "2027-01-02");
+        // 负温解析。
+        assert_eq!(days[0].tmin, -2);
+    }
+
+    #[test]
+    fn cn_code_to_wmo_categories() {
+        assert_eq!(cn_code_to_wmo(0), 0);
+        assert_eq!(cn_code_to_wmo(1), 2);
+        assert_eq!(cn_code_to_wmo(2), 3);
+        assert_eq!(cn_code_to_wmo(4), 95);
+        assert_eq!(cn_code_to_wmo(5), 95);
+        assert_eq!(cn_code_to_wmo(6), 71);
+        assert_eq!(cn_code_to_wmo(7), 61);
+        assert_eq!(cn_code_to_wmo(12), 61);
+        assert_eq!(cn_code_to_wmo(17), 71);
+        assert_eq!(cn_code_to_wmo(18), 45);
+        assert_eq!(cn_code_to_wmo(20), 45);
+        assert_eq!(cn_code_to_wmo(53), 45);
+        assert_eq!(cn_code_to_wmo(24), 61);
+        // 未知码 → 多云兜底。
+        assert_eq!(cn_code_to_wmo(99), 2);
+    }
+
     /// 需要联网的手动验证：`cargo test fetch_online_integration -- --ignored --nocapture`。
     #[test]
     #[ignore]
     fn fetch_online_integration() {
-        let c = fetch_weather_online("2026-11-29");
+        let c = fetch_weather_online("2026-11-30");
         println!("{c:?}");
         assert!(c.is_some());
         let c = c.expect("online fetch");
-        assert_eq!(c.date, "2026-11-29");
+        assert_eq!(c.date, "2026-11-30");
         assert!(!c.city.is_empty());
         assert!((3..=5).contains(&c.days.len()));
         // 缓存往返。
@@ -1061,20 +1166,12 @@ mod tests {
 
     #[test]
     fn json_extractors() {
-        let geo = r#"{"ip":"1.2.3.4","success":true,"latitude":30.294,"longitude":120.161,"city":"Hangzhou","flag": {"x":1}}"#;
-        assert_eq!(parse_ipwho(geo), Some((30.294, 120.161, "Hangzhou".into())));
-        // success=false 或缺字段 → None。
-        assert_eq!(parse_ipwho(r#"{"success":false}"#), None);
-
-        let meteo = r#"{"daily":{"time":["2026-11-29","2026-11-30"],"weather_code":[0,61],"temperature_2m_max":[8.4,11.0],"temperature_2m_min":[-2.5,3.2]},"generationtime_ms":0.1}"#;
-        let days = parse_open_meteo(meteo).expect("parse meteo");
-        assert_eq!(days.len(), 2);
-        assert_eq!(days[0].date, "2026-11-29");
-        assert_eq!(days[0].code, 0);
-        assert_eq!(days[0].tmin, -3);
-        assert_eq!(days[0].tmax, 8);
-        assert_eq!(days[1].code, 61);
-        // 嵌套对象里的同名键不干扰；缺数组 → None。
-        assert_eq!(parse_open_meteo(r#"{"daily":{}}"#), None);
+        // 轻量浅层 JSON 解析器的基础用例（天气各源共用）。
+        let geo = r#"{"ip":"1.2.3.4","success":true,"latitude":30.294,"city":"Hangzhou","flag": {"x":1}}"#;
+        assert_eq!(json_get_number(geo, "latitude"), Some(30.294));
+        assert_eq!(json_get_string(geo, "city"), Some("Hangzhou".into()));
+        // 嵌套对象里的同名键不干扰；缺键 → None。
+        assert_eq!(json_get_number(r#"{"daily":{}}"#, "time"), None);
+        assert_eq!(json_get_string(geo, "missing"), None);
     }
 }

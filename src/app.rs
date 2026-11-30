@@ -876,6 +876,7 @@ fn show_calendar(
     ui: &mut egui::Ui,
     lang: Lang,
     weather: &Option<(String, Vec<calendar::WeatherDay>)>,
+    weather_stale: bool,
 ) {
     let (ty, tm, td) = local_today();
     let grid = calendar::month_grid(ty, tm);
@@ -912,6 +913,11 @@ fn show_calendar(
             title.push_str(" · ");
             title.push_str(city);
         }
+    }
+    // 过期缓存（断网时的旧数据）明示。
+    if weather_stale && weather.as_ref().is_some_and(|(_, d)| !d.is_empty()) {
+        title.push_str(" · ");
+        title.push_str(i18n::t(lang, "weather-cached"));
     }
     ui.label(egui::RichText::new(title).weak());
 
@@ -2031,6 +2037,9 @@ pub struct GitPmApp {
     // 数据时每会话至多联网一次；离线/失败静默（不显示天气条）。
     /// 天气数据（城市 + 逐日预报）；None = 尚未获取或获取失败。
     weather: Option<(String, Vec<calendar::WeatherDay>)>,
+
+    /// 展示中的天气是否为过期缓存（缓存日期 ≠ 今天且联网未成功）。
+    weather_stale: bool,
     /// 本会话是否已做过缓存检查（保证联网至多发起一次）。
     weather_checked: bool,
     /// Cloned into the weather worker thread.
@@ -2127,6 +2136,7 @@ impl GitPmApp {
             focus_setup_pw1: true,
             focus_unlock_pw: true,
             weather: None,
+            weather_stale: false,
             weather_checked: false,
             weather_tx,
             weather_rx,
@@ -2210,22 +2220,25 @@ impl GitPmApp {
 
     // ---------------------------------------------------------------- setup
 
-    /// 密码页天气数据准备：优先命中当天缓存（gitpm-weather.json）；
-    /// 无当天数据才联网一次（每会话至多一次），失败静默。
+    /// 密码页天气数据准备：**每次启动都联网更新**（每会话至多一次），
+    /// 更新完成前/失败时显示缓存（gitpm-weather.json，不限日期）；
+    /// 缓存非当天时在标题标注「缓存」。失败静默。
     fn prepare_weather(&mut self) {
+        self.drain_weather();
         if self.weather_checked {
-            self.drain_weather();
             return;
         }
         self.weather_checked = true;
         let today = today_string();
-        if let Some(c) = std::fs::read_to_string(WEATHER_CACHE_PATH)
-            .ok()
-            .and_then(|s| calendar::parse_weather_cache(&s))
-            .filter(|c| c.date == today)
-        {
-            self.weather = Some((c.city, c.days));
-            return;
+        // 先展示缓存（无论日期），联网成功后由 drain_weather 覆盖。
+        if self.weather.is_none() {
+            if let Some(c) = std::fs::read_to_string(WEATHER_CACHE_PATH)
+                .ok()
+                .and_then(|s| calendar::parse_weather_cache(&s))
+            {
+                self.weather_stale = c.date != today;
+                self.weather = Some((c.city, c.days));
+            }
         }
         let tx = self.weather_tx.clone();
         std::thread::spawn(move || {
@@ -2238,7 +2251,7 @@ impl GitPmApp {
         });
     }
 
-    /// 收取后台天气结果并写回按天缓存（下一天才需要再次联网）。
+    /// 收取后台天气结果并覆盖缓存（每次启动都刷新缓存文件）。
     fn drain_weather(&mut self) {
         while let Ok(msg) = self.weather_rx.try_recv() {
             let cache = calendar::WeatherCache {
@@ -2247,6 +2260,7 @@ impl GitPmApp {
                 days: msg.days.clone(),
             };
             let _ = std::fs::write(WEATHER_CACHE_PATH, calendar::weather_cache_json(&cache));
+            self.weather_stale = false;
             self.weather = Some((msg.city, msg.days));
         }
     }
@@ -2301,7 +2315,7 @@ impl GitPmApp {
                 self.show_error(ui);
                 // 日历（天气信息并入日期格，离线静默）。
                 ui.add_space(12.0);
-                show_calendar(ctx, ui, lang, &self.weather);
+                show_calendar(ctx, ui, lang, &self.weather, self.weather_stale);
             });
         });
     }
@@ -2418,7 +2432,7 @@ impl GitPmApp {
                 self.show_error(ui);
                 // 日历（天气信息并入日期格，离线静默）。
                 ui.add_space(12.0);
-                show_calendar(ctx, ui, lang, &self.weather);
+                show_calendar(ctx, ui, lang, &self.weather, self.weather_stale);
             });
         });
     }
