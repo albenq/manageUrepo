@@ -1,6 +1,6 @@
 [package]
 name = "git-pm"
-version = "0.92.0"
+version = "0.93.0"
 edition = "2021"
 
 [dependencies]
@@ -14,6 +14,9 @@ rfd = "0.15"
 # 天气获取（密码页日历）：native-tls 在 Windows 上走系统 Schannel，
 # Win7 原生支持，避免 rustls/ring 在 win7-windows-msvc 目标的构建问题。
 ureq = { version = "2", default-features = false, features = ["native-tls"] }
+# 文件状态实时监控（浏览器自动刷新）：Windows 走 ReadDirectoryChangesW，
+# Win7 原生可用；windows-sys 0.48 与 win7 构建的 -L native 库路径配套。
+notify = "6"
 
 [build-dependencies]
 winresource = "0.1"

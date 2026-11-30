@@ -159,6 +159,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("err-editor-not-set", "未配置文本编辑器（菜单：设置 → 设置文本编辑器...）", "No text editor configured (menu: Settings → Set text editor...)"),
     ("editor-default-used", "使用系统默认关联程序打开", "Opened with the system's default program"),
     ("menu-show-in-explorer", "在资源管理器中显示", "Show in Explorer"),
+    ("menu-add", "加入版本控制（add）", "Add to VCS"),
     ("log-reveal-title", "打开位置（{path}）", "Reveal location ({path})"),
     ("err-reveal", "打开资源管理器失败：{err}", "Failed to open Explorer: {err}"),
     // ------------------------------------------------ 状态区
@@ -220,6 +221,7 @@ const TABLE: &[(&str, &str, &str)] = &[
     ("err-load-credential", "读取凭据（{label}）失败", "Failed to load credential ({label})"),
     // ------------------------------------------------ 忙碌标签 / 后台合成文案
     ("busy-commit", "正在提交（commit）…", "Committing…"),
+    ("busy-add", "正在加入版本控制（add）…", "Adding to VCS…"),
     ("busy-pull", "正在拉取（pull）…", "Pulling…"),
     ("busy-push", "正在推送（push）…", "Pushing…"),
     ("busy-push-to", "正在推送到 {remote}（{branch}）…", "Pushing to {remote} ({branch})…"),

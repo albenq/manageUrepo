@@ -365,6 +365,9 @@ enum ResultKind {
     Tag(String),
     /// `svn status` (single-message read-only batch for SVN projects).
     SvnStatus,
+    /// `git add -- <path>` / `svn add --force -- <path>`（右键「加入版本
+    /// 控制」）；payload = output-log label.
+    Add(String),
     /// `svn update [...]`; payload = output-log label.
     SvnUpdate(String),
 }
@@ -397,6 +400,30 @@ struct LocResult {
 /// rapid project switch never mixes data between projects.
 fn should_apply(result_project_id: i64, selected_id: Option<i64>) -> bool {
     selected_id == Some(result_project_id)
+}
+
+/// 文件监控事件过滤：路径位于版本控制内部目录（`.git`/`.svn` 任意层
+/// 级的组成部分）时返回 true（该事件应忽略）。这些目录高频变动
+/// （index/wc.db），但不反映工作区文件状态。
+fn is_vcs_internal_path(p: &Path) -> bool {
+    p.components()
+        .any(|c| matches!(c.as_os_str().to_str(), Some(".git") | Some(".svn")))
+}
+
+/// 文件监控防抖判定：`last_event` 起 700ms 内无新事件才触发刷新，
+/// 避免编辑器/构建工具的连续写入风暴让 git status 连发。
+fn should_flush_fs_events(last_event: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    const DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(700);
+    matches!(last_event, Some(t) if now.duration_since(t) >= DEBOUNCE)
+}
+
+/// 浏览器条目相对仓库根的路径（porcelain/svn status 恒以 `/` 分隔）。
+fn entry_rel_path(rel_prefix: &str, name: &str) -> String {
+    if rel_prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{rel_prefix}/{name}")
+    }
 }
 
 /// Scrub credential material from a git output inside the worker thread,
@@ -1138,7 +1165,8 @@ fn format_version_corner(version: &str, date: &str, build: &str, build_word: &st
 
 /// 运行时依赖库名清单（build.rs 从 Cargo.toml 注入，逗号分隔）。
 fn dependency_list() -> Vec<&'static str> {
-    const FALLBACK: &str = "eframe,egui_extras,rusqlite,argon2,aes-gcm,rand,rfd,ureq,windows-sys";
+    const FALLBACK: &str =
+        "eframe,egui_extras,rusqlite,argon2,aes-gcm,rand,rfd,ureq,notify,windows-sys";
     let raw = option_env!("GIT_PM_DEPENDENCIES").unwrap_or(FALLBACK);
     raw.split(',')
         .map(str::trim)
@@ -2045,6 +2073,13 @@ pub struct GitPmApp {
     /// Cloned into the weather worker thread.
     weather_tx: mpsc::Sender<WeatherMsg>,
     weather_rx: mpsc::Receiver<WeatherMsg>,
+    /// 文件系统监控器（选中项目时建立，切走即丢弃）。
+    watcher: Option<notify::RecommendedWatcher>,
+    /// 监控事件通知（事件线程只发 `()`，由 UI 线程防抖后刷新）。
+    fs_tx: mpsc::Sender<()>,
+    fs_rx: mpsc::Receiver<()>,
+    /// 最近一次收到监控事件的时刻（防抖锚点）。
+    fs_dirty_at: Option<std::time::Instant>,
     gen_opts: GenOptions,
     /// `false` = 明文显示生成结果（默认，可选中复制）；`true` = 用 `•` 遮蔽显示。
     gen_masked: bool,
@@ -2061,6 +2096,7 @@ impl GitPmApp {
         let (loc_tx, loc_rx) = mpsc::channel();
         let (scan_tx, scan_rx) = mpsc::channel();
         let (weather_tx, weather_rx) = mpsc::channel();
+        let (fs_tx, fs_rx) = mpsc::channel();
         let mut app = Self {
             conn: None,
             open_error: None,
@@ -2140,6 +2176,10 @@ impl GitPmApp {
             weather_checked: false,
             weather_tx,
             weather_rx,
+            watcher: None,
+            fs_tx,
+            fs_rx,
+            fs_dirty_at: None,
             gen_opts: GenOptions::default(),
             gen_masked: false,
             gen_result: String::new(),
@@ -2481,6 +2521,7 @@ impl GitPmApp {
         self.drain_results();
         self.drain_loc_results();
         self.drain_scan_results();
+        self.drain_fs_events();
         self.show_top_bar(ctx);
         self.show_project_list(ctx);
         self.sync_status_for_selection();
@@ -3051,8 +3092,19 @@ impl GitPmApp {
         match self.selected {
             Some(id) => {
                 self.status_loaded_for = Some(id);
+                // 切换项目即重建文件监控（旧监控随字段覆盖自动丢弃），
+                // 外部改动文件即可实时刷新状态。
+                if let Some(project) = self.projects.iter().find(|p| p.id == id) {
+                    let path = PathBuf::from(&project.path);
+                    self.watch_project_root(&path);
+                }
+                // 缓存先上屏（即时反馈），同时始终后台刷新一次——外部
+                // 或上次会话留下的变更能立刻反映出来。
                 match self.status_cache.get(&id) {
-                    Some(cache) => self.status = Some(snapshot_from_cache(cache)),
+                    Some(cache) => {
+                        self.status = Some(snapshot_from_cache(cache));
+                        self.trigger_status_refresh(id);
+                    }
                     None => {
                         self.status = None; //「加载中…」+ progress bar
                         if let Some(project) = self.projects.iter().find(|p| p.id == id) {
@@ -3065,7 +3117,59 @@ impl GitPmApp {
             None => {
                 self.status_loaded_for = None;
                 self.status = None;
+                // 取消选择即停止监控。
+                self.watcher = None;
             }
+        }
+    }
+
+    /// 监控选中项目根目录（递归）。事件线程只做过滤 + 通知（发 `()`），
+    /// 真正的刷新由 UI 线程防抖后执行。监控失败静默（如目录被删）。
+    fn watch_project_root(&mut self, root: &Path) {
+        let tx = self.fs_tx.clone();
+        let handler = move |res: Result<notify::Event, notify::Error>| {
+            let Ok(ev) = res else { return };
+            // 只关心增删改；访问/元数据探测类事件忽略。路径含 .git/.svn
+            // 的一律忽略（版本控制内部文件高频变动且不影响工作区状态）。
+            let relevant = matches!(
+                ev.kind,
+                notify::EventKind::Create(_)
+                    | notify::EventKind::Modify(_)
+                    | notify::EventKind::Remove(_)
+            ) && ev.paths.iter().any(|p| !is_vcs_internal_path(p));
+            if relevant {
+                let _ = tx.send(());
+            }
+        };
+        match notify::recommended_watcher(handler) {
+            Ok(mut watcher) => {
+                use notify::Watcher;
+                let _ = watcher.watch(root, notify::RecursiveMode::Recursive);
+                self.watcher = Some(watcher);
+            }
+            Err(_) => self.watcher = None,
+        }
+    }
+
+    /// 收取文件监控事件并防抖：事件持续到达则不断推迟；停止 700ms 后
+    /// 触发一次「状态刷新 + 浏览目录重列」。防抖参数与判定见
+    /// [`should_flush_fs_events`]。
+    fn drain_fs_events(&mut self) {
+        while self.fs_rx.try_recv().is_ok() {
+            self.fs_dirty_at = Some(std::time::Instant::now());
+        }
+        let now = std::time::Instant::now();
+        if !should_flush_fs_events(self.fs_dirty_at, now) {
+            return;
+        }
+        self.fs_dirty_at = None;
+        let Some(project) = self.selected_project().cloned() else {
+            return;
+        };
+        self.trigger_status_refresh(project.id);
+        // 工作区文件可能增删（新建/删除/重命名），同步重列当前目录。
+        if let Some(p) = self.browser_path.clone() {
+            self.load_browser_dir(p);
         }
     }
 
@@ -3479,6 +3583,24 @@ impl GitPmApp {
                     self.load_browser_dir(parent.to_path_buf());
                 }
             }
+            // 手动刷新：重列当前目录 + 后台刷新项目状态（外部改动或
+            // 监控未覆盖的场景兜底）。
+            if ui
+                .add_enabled(
+                    self.busy.is_none(),
+                    egui::Button::new(format!(
+                        "{} {}",
+                        icons::ICON_REFRESH,
+                        i18n::t(lang, "btn-refresh")
+                    )),
+                )
+                .clicked()
+            {
+                if let Some(p) = self.browser_path.clone() {
+                    self.load_browser_dir(p);
+                }
+                self.manual_refresh_status();
+            }
         });
         ui.separator();
 
@@ -3533,11 +3655,7 @@ impl GitPmApp {
             .browser_entries
             .iter()
             .map(|e| {
-                let rel = if rel_prefix.is_empty() {
-                    e.name.clone()
-                } else {
-                    format!("{rel_prefix}/{}", e.name)
-                };
+                let rel = entry_rel_path(&rel_prefix, &e.name);
                 status_map
                     .as_ref()
                     .and_then(|m| status_for_entry(m, &rel, e.is_dir))
@@ -3670,6 +3788,7 @@ impl GitPmApp {
 
                     // 右键菜单动作（在闭包内置位，闭包外执行，避免借用冲突）。
                     let mut reveal_target: Option<PathBuf> = None;
+                    let mut add_target: Option<String> = None;
 
                     if *is_dir {
                         // 表格整格响应默认只有 hover 感应，因此沿用各格内
@@ -3689,6 +3808,13 @@ impl GitPmApp {
                                 if ui.button(i18n::t(lang, "menu-show-in-explorer")).clicked() {
                                     reveal_target =
                                         self.browser_path.as_ref().map(|p| p.join(name));
+                                    ui.close_menu();
+                                }
+                                // 未版本控制的目录（含其未跟踪子树）→ 加入仓库。
+                                if entry_status == Some(FileStatus::Untracked)
+                                    && ui.button(i18n::t(lang, "menu-add")).clicked()
+                                {
+                                    add_target = Some(entry_rel_path(&rel_prefix, name));
                                     ui.close_menu();
                                 }
                             });
@@ -3714,6 +3840,13 @@ impl GitPmApp {
                                         self.browser_path.as_ref().map(|p| p.join(name));
                                     ui.close_menu();
                                 }
+                                // 未版本控制的文件 → 加入仓库。
+                                if entry_status == Some(FileStatus::Untracked)
+                                    && ui.button(i18n::t(lang, "menu-add")).clicked()
+                                {
+                                    add_target = Some(entry_rel_path(&rel_prefix, name));
+                                    ui.close_menu();
+                                }
                             });
                             if clickable {
                                 row_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -3722,6 +3855,9 @@ impl GitPmApp {
                     }
                     if let Some(target) = reveal_target {
                         self.reveal_in_explorer(&target);
+                    }
+                    if let Some(rel) = add_target {
+                        self.do_vcs_add(rel);
                     }
                 });
             });
@@ -3972,6 +4108,11 @@ impl GitPmApp {
             ResultKind::BranchList => self.apply_status_part(result, StatusPart::Branches),
             ResultKind::TagList => self.apply_status_part(result, StatusPart::Tags),
             ResultKind::SvnStatus => self.apply_svn_status(result),
+            ResultKind::Add(label) => {
+                self.log_write_result(&label, &result.output);
+                self.clear_busy_if(project_id);
+                self.trigger_status_refresh(project_id);
+            }
             ResultKind::SvnUpdate(label) => {
                 self.log_write_result(&label, &result.output);
                 self.clear_busy_if(project_id);
@@ -4261,10 +4402,46 @@ impl GitPmApp {
         Some(split_credential_secret(&secret))
     }
 
+    /// 浏览器右键「加入版本控制」：git 用 `git add -- <rel>`；svn 用
+    /// `svn add --force -- <rel>`（目录递归纳入、已版本化项自动跳过）。
+    /// 完成后由结果回填记日志并刷新状态区。
+    fn do_vcs_add(&mut self, rel: String) {
+        if self.busy.is_some() || rel.is_empty() {
+            return;
+        }
+        let Some(project) = self.selected_project().cloned() else {
+            return;
+        };
+        let is_svn = project.vcs == "svn";
+        self.busy = Some(BusyOp {
+            project_id: project.id,
+            label: i18n::t(self.lang, "busy-add").to_string(),
+        });
+        let tx = self.result_tx.clone();
+        let path = PathBuf::from(&project.path);
+        let project_id = project.id;
+        let label = if is_svn {
+            format!("svn add --force -- {rel}")
+        } else {
+            format!("git add -- {rel}")
+        };
+        std::thread::spawn(move || {
+            let output = if is_svn {
+                svn::run(&path, &["add", "--force", "--", &rel])
+            } else {
+                git::run(&path, &["add", "--", &rel])
+            };
+            let _ = tx.send(GitResult {
+                project_id,
+                kind: ResultKind::Add(label),
+                output,
+            });
+        });
+    }
+
     /// Commit 按钮：`commit_all` 在后台线程执行；完成后由结果回填清 busy、
     /// 记日志并刷新状态区。
-    fn do_commit(&mut self) {
-        if self.busy.is_some() {
+    fn do_commit(&mut self) {        if self.busy.is_some() {
             return;
         }
         let Some(project) = self.selected_project().cloned() else {
@@ -6702,6 +6879,44 @@ mod tests {
         assert!(!should_apply(7, Some(8)));
         // No project selected at all: nothing may be applied to the display.
         assert!(!should_apply(7, None));
+    }
+
+    #[test]
+    fn vcs_internal_paths_are_filtered() {
+        // 任意层级的 .git/.svn 组成部分都要过滤（监控高频内部变动）。
+        assert!(is_vcs_internal_path(Path::new("repo/.git/index")));
+        assert!(is_vcs_internal_path(Path::new("repo/.git/objects/ab/cdef")));
+        assert!(is_vcs_internal_path(Path::new("repo/.svn/wc.db")));
+        assert!(is_vcs_internal_path(Path::new("repo/sub/.svn/entries")));
+        // 普通工作区文件/目录不过滤。
+        assert!(!is_vcs_internal_path(Path::new("repo/src/main.rs")));
+        assert!(!is_vcs_internal_path(Path::new("repo/.github/workflows/ci.yml")));
+        assert!(!is_vcs_internal_path(Path::new("repo/gitignore")));
+    }
+
+    #[test]
+    fn fs_events_debounce_rules() {
+        let now = std::time::Instant::now();
+        // 无事件不刷新。
+        assert!(!should_flush_fs_events(None, now));
+        // 刚收到事件：还在防抖窗口内。
+        assert!(!should_flush_fs_events(Some(now), now));
+        // 700ms 无新事件 → 刷新。
+        assert!(should_flush_fs_events(
+            Some(now - std::time::Duration::from_millis(700)),
+            now
+        ));
+        assert!(!should_flush_fs_events(
+            Some(now - std::time::Duration::from_millis(699)),
+            now
+        ));
+    }
+
+    #[test]
+    fn entry_rel_path_joins_prefix() {
+        assert_eq!(entry_rel_path("", "a.txt"), "a.txt");
+        assert_eq!(entry_rel_path("src", "main.rs"), "src/main.rs");
+        assert_eq!(entry_rel_path("src/lib", "sub"), "src/lib/sub");
     }
 
     #[test]
